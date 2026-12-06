@@ -135,3 +135,7 @@ pc/         Windows app (C++17, Direct2D, WASAPI); pc/src/core is portable and u
 tests/      unit tests; installer_check.cpp exercises the installer on a scratch folder
 tools/      import checker for the plugin, icon generator
 ```
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
