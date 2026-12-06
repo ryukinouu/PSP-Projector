@@ -1,0 +1,137 @@
+# PSP-Projector
+
+Shows a PSP's screen in a window on a Windows PC and plays its sound, over the USB cable.
+Made for sharing a game on Discord or recording it: the window shows only the picture, and its
+controls appear only while the mouse is over it.
+
+It works with retail games (UMD discs and ISO/CSO images) and with homebrew, on a PSP running
+the ARK-4 custom firmware.
+
+| Part | File | Runs on |
+|---|---|---|
+| Plugin | `psp-projector.prx` | PSP with ARK-4 custom firmware (6.60 / 6.61) |
+| App | `PSP-Projector.exe` | Windows 10 / 11, 64-bit. One file, nothing to install |
+
+Both files are on the [Releases](../../releases) page. The app contains the plugin and installs it
+for you, so `PSP-Projector.exe` is all you need; the separate `.prx` is for installing by hand.
+
+## Setting up
+
+1. **Plugin (once per PSP).** Put the PSP in USB mode (Settings → USB Connection), start
+   `PSP-Projector.exe`, right-click its window and choose **Install plugin on PSP…**. This copies
+   `SEPLUGINS\psp-projector.prx` to the memory stick and adds two lines to
+   `SEPLUGINS\PLUGINS.TXT`:
+
+   ```
+   umd, ms0:/SEPLUGINS/psp-projector.prx, on
+   homebrew, ms0:/SEPLUGINS/psp-projector.prx, on
+   ```
+
+   Nothing else is changed, and the previous `PLUGINS.TXT` is kept as
+   `PLUGINS.TXT.psp-projector-backup`. To do it by hand, copy the file and add those lines
+   yourself. (On a PSP Go that runs from internal storage, the path is
+   `ef0:/SEPLUGINS/psp-projector.prx`.)
+
+   `umd` loads the plugin for retail games, `homebrew` for homebrew apps (ARK's own launcher
+   counts as homebrew too). With two lines either can be switched off on its own.
+2. **USB driver (once per PC).** While a game runs with the plugin, the PSP appears to Windows as
+   the device "PSP Type B". It needs the *libusb-win32* or the *WinUSB* driver. Start a game with
+   the cable connected, open the free tool [Zadig](https://zadig.akeo.ie), choose
+   Options → List All Devices, pick "PSP Type B", select libusb-win32 or WinUSB and press
+   Install Driver. A PC that was already set up for RemoteJoyLite has this driver and needs
+   nothing more.
+3. **Play.** Leave USB mode, start a game or a homebrew app, and connect the cable. The picture
+   appears in the window within a few seconds.
+
+Windows may warn that the app is from an unknown publisher, because it is not code-signed.
+Choose *More info → Run anyway*.
+
+To remove the plugin, change `on` to `off` on its lines in `PLUGINS.TXT`, or delete the lines
+and the file.
+
+### Known issue: black screen when a game starts with the cable connected
+
+On the PSP-3000 used for testing, a game sometimes stays on a black screen while starting and the
+PSP switches itself off about 20 seconds later, if the USB cable is connected to the PC while the
+game boots. This also happens with no plugin installed at all, so it is not caused by
+PSP-Projector. It did not happen in testing when the cable was **connected after the game's first
+logo appeared**, so that is the recommended way to start. The stream starts as soon as the cable
+is in.
+
+## Using the app
+
+| | |
+|---|---|
+| Right-click, or the gear button | All settings |
+| `F11`, double-click | Fullscreen |
+| `F12` | Save a screenshot to `Pictures\PSP-Projector` |
+| `Ctrl+C` | Copy a screenshot |
+| `M`, mouse wheel | Mute, volume |
+| `1` – `4` | Window size 1× – 4× |
+
+Settings worth knowing:
+
+- **Frame rate** – 30 fps is the default. 60 fps sends twice the data and costs the PSP more time.
+- **Picture quality** – *Standard* sends 16-bit colour; *Full colour* sends the game's 32-bit
+  picture unchanged, at twice the data.
+- **Smoothness** – how much the plugin may compete with the game for processor time.
+  *Automatic* starts with the game always going first and only raises the plugin's share if the
+  stream is clearly starved.
+- **Sound delay** – a longer delay tolerates more hiccups before the sound crackles.
+- **Advanced → Let the plugin use game memory** – only for PSPs with little spare memory
+  (PSP-1000) when the app reports that there is no memory for video. Off by default.
+
+Command-line options:
+
+- `PSP-Projector.exe --demo` runs the app with a built-in test picture and tone instead of a PSP,
+  which is handy for setting up a Discord share.
+- `PSP-Projector.exe --log` writes a log to `%APPDATA%\PSP-Projector\log.txt`, useful when
+  reporting a problem.
+
+## How the plugin stays out of the game's way
+
+- It is loaded for games and homebrew only: not for the XMB or PS1 games.
+- It allocates its buffers only while the PC app is streaming, never from game memory unless
+  asked to, and frees them when the stream stops. If memory is short it sends a half-size
+  picture or sound only, and says so.
+- It writes to no hardware registers and patches no firmware code. For sound it hooks the
+  audio output system calls through the custom firmware's own interface; each hook calls the
+  original function first and then copies the samples.
+- Every wait has a time limit, so a pulled cable or a stalled PC cannot hold it up.
+- The screen is read around the processor's cache, so capturing cannot leave stale video
+  memory in the cache for the game to find.
+- A frame copied while the game swapped buffers is dropped and captured again at once. Only
+  if that keeps happening is one sent anyway, so the picture never freezes.
+
+Limits: games and homebrew that use the USB port themselves (cameras, microphones, GPS, USB
+storage modes of file managers and of ARK's launcher) cannot use it while the plugin is loaded; the XMB and PS1 games
+are not streamed; controller input from the PC is not implemented. So far it has been tested on
+a PSP-3000 only.
+
+## Building
+
+Everything builds in Docker; no compiler is needed on Windows. From Git Bash in this folder:
+
+```sh
+P="$(pwd -W)"    # the project path in C:/... form
+
+# 1. plugin  ->  dist/psp-projector.prx
+MSYS_NO_PATHCONV=1 docker run --rm -v "$P:/src:ro" -v "$P/dist:/out" pspdev/pspdev sh /src/build-plugin.sh
+
+# 2. app (embeds the plugin)  ->  dist/PSP-Projector.exe
+docker build -t psp-projector-pc -f docker/Dockerfile.pc docker
+MSYS_NO_PATHCONV=1 docker run --rm -v "$P:/src:ro" -v "$P/dist:/out" psp-projector-pc sh /src/build-pc.sh
+
+# unit tests (plugin logic and app core, under AddressSanitizer / UBSan)
+MSYS_NO_PATHCONV=1 docker run --rm --security-opt seccomp=unconfined -v "$P:/src:ro" psp-projector-pc sh /src/tests/run-tests.sh
+```
+
+## Layout
+
+```
+protocol/   the wire format shared by both sides (one header)
+plugin/     PSP kernel plugin (C)
+pc/         Windows app (C++17, Direct2D, WASAPI); pc/src/core is portable and unit-tested
+tests/      unit tests; installer_check.cpp exercises the installer on a scratch folder
+tools/      import checker for the plugin, icon generator
+```

@@ -1,0 +1,4 @@
+# Keep LF line endings everywhere: the build scripts run inside Linux containers.
+* text=auto eol=lf
+*.ico binary
+*.png binary

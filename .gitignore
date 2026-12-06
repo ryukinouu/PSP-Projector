@@ -1,0 +1,15 @@
+# build output (published as release files, not committed)
+dist/
+*.o
+*.elf
+*.prx
+*.SFO
+*.exe
+*.res.o
+pc/res/psp-projector.prx
+
+# editor and tool leftovers
+__pycache__/
+*.pyc
+.vscode/
+.vs/
