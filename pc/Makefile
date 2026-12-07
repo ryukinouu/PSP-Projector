@@ -15,10 +15,12 @@ OBJS = $(SRCS:.cpp=.o) res/app.res.o
 PSP-Projector.exe: $(OBJS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJS) $(LIBS)
 
+src/app.o: src/version.h
+
 %.o: %.cpp
 	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
-res/app.res.o: res/app.rc res/app.manifest res/app.ico res/psp-projector.prx src/resource.h
+res/app.res.o: res/app.rc res/app.manifest res/app.ico res/psp-projector.prx src/resource.h src/version.h
 	$(WINDRES) -Isrc -Ires --codepage=65001 -O coff -o $@ res/app.rc
 
 clean:

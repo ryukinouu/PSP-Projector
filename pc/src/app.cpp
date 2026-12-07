@@ -31,6 +31,7 @@
 #include "session.h"
 #include "settings.h"
 #include "sysdll.h"
+#include "version.h"
 
 using namespace ppj;
 
@@ -923,7 +924,7 @@ void driver_done(DWORD code)
 void show_about()
 {
     MessageBoxW(g.hwnd,
-                L"PSP-Projector 1.0\n\n"
+                L"PSP-Projector " PPJ_APP_VERSION_W L"\n\n"
                 L"Shows the screen of a PSP running custom firmware (ARK-4) and plays its sound, "
                 L"over the USB cable.\n\n"
                 L"F11  fullscreen          F12  save screenshot\n"

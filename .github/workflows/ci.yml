@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The PSP toolchain the released plugin is built with (pspdev/pspdev of 2026-12-03): with it the
+  # plugin builds byte for byte as released. A newer SDK can change the plugin's kernel imports,
+  # so move to one only after tools/check_imports.py and a try on a real PSP.
+  PSPDEV_IMAGE: pspdev/pspdev@sha256:197b0f4e483ad9d1a24cf43a1656d2bd19ab372666421d181c37d2b5fbb0b945
+
+jobs:
+  tests:
+    name: Unit tests (AddressSanitizer, UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t psp-projector-pc -f docker/Dockerfile.pc docker
+      - run: docker run --rm --security-opt seccomp=unconfined -v "$PWD:/src:ro" psp-projector-pc sh /src/tests/run-tests.sh
+
+  build:
+    name: Plugin and app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # A tag v0.3.0 builds version 0.3.0; anything else says "dev" and the commit.
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"
+            if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::Release tags look like v0.3.0, not $GITHUB_REF_NAME."
+              exit 1
+            fi
+          else
+            version="dev $(git rev-parse --short HEAD)"
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Plugin
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" "$PSPDEV_IMAGE" sh /src/build-plugin.sh
+      - name: App
+        run: |
+          docker build -t psp-projector-pc -f docker/Dockerfile.pc docker
+          docker run --rm -e VERSION -v "$PWD:/src:ro" -v "$PWD/dist:/out" psp-projector-pc sh /src/build-pc.sh
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/dist:/out" psp-projector-pc sh /src/tests/build-windows-checks.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PSP-Projector
+          if-no-files-found: error
+          path: |
+            dist/PSP-Projector.exe
+            dist/psp-projector.prx
+            dist/installer_check.exe
+
+  windows:
+    name: Windows checks
+    needs: build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PSP-Projector
+          path: dist
+      # A folder with a PSP folder in it stands in for the memory stick. The second run finds the
+      # plugin installed and must not add it twice.
+      - name: Plugin installer
+        run: |
+          $stick = Join-Path $env:RUNNER_TEMP 'stick'
+          New-Item -ItemType Directory -Force (Join-Path $stick 'PSP') | Out-Null
+          foreach ($run in 1..2) {
+            & dist\installer_check.exe "$stick\" dist\psp-projector.prx
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          $lines = @(Get-Content (Join-Path $stick 'SEPLUGINS\PLUGINS.TXT') | Where-Object { $_ -match 'psp-projector\.prx' })
+          if ($lines.Count -ne 2) { Write-Error "PLUGINS.TXT: $($lines -join ' | ')"; exit 1 }
+          $installed = (Get-FileHash (Join-Path $stick 'SEPLUGINS\psp-projector.prx')).Hash
+          if ($installed -ne (Get-FileHash dist\psp-projector.prx).Hash) { Write-Error 'The installed plugin differs.'; exit 1 }
+      - name: The app starts (demo mode)
+        run: |
+          $app = Start-Process dist\PSP-Projector.exe -ArgumentList '--demo' -PassThru
+          Start-Sleep -Seconds 8
+          $app.Refresh()
+          if ($app.HasExited) { Write-Error "PSP-Projector exited with code $($app.ExitCode)."; exit 1 }
+          "Running, window title '$($app.MainWindowTitle)'"
+          Stop-Process -Id $app.Id -Force
+      - name: The version in the exe
+        if: github.ref_type == 'tag'
+        run: |
+          $want = '${{ github.ref_name }}'.Substring(1)
+          $got = (Get-Item dist\PSP-Projector.exe).VersionInfo.ProductVersion
+          if ($got -ne $want) { Write-Error "The exe says $got, the tag $want."; exit 1 }
+
+  # A tag v0.3.0 publishes the release here and, as project-v0.3.0, in the public
+  # ryukinouu/raven-suite-releases, which is where Raven Suite installs PSP-Projector from.
+  release:
+    name: Publish
+    needs: [tests, windows]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PSP-Projector
+          path: dist
+      # The notes are release-notes/v0.3.0.md if there is one, else the tag's message; the
+      # checksums are added. The public copy leaves out lines that link into this private repo.
+      - name: Notes
+        run: |
+          tag="$GITHUB_REF_NAME"
+          git fetch --force origin "refs/tags/$tag:refs/tags/$tag"
+          if [ -f "release-notes/$tag.md" ]; then
+            cp "release-notes/$tag.md" notes.md
+          elif [ "$(git cat-file -t "$tag")" = tag ]; then
+            git tag -l --format='%(contents)' "$tag" | sed '/-----BEGIN/,$d' > notes.md
+          fi
+          [ -s notes.md ] || echo "PSP-Projector ${tag#v}" > notes.md
+          {
+            echo
+            echo '## SHA-256'
+            echo
+            echo '```'
+            (cd dist && sha256sum PSP-Projector.exe psp-projector.prx)
+            echo '```'
+          } >> notes.md
+          grep -v 'github\.com/ryukinouu/PSP-Projector' notes.md > public-notes.md
+          echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+      - name: Release in this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/PSP-Projector.exe dist/psp-projector.prx --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/PSP-Projector.exe dist/psp-projector.prx \
+              --verify-tag --title "PSP-Projector $VERSION" --notes-file notes.md
+          fi
+      - name: Release in raven-suite-releases
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          GH_REPO: ryukinouu/raven-suite-releases
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::The RELEASES_TOKEN secret is not set, so this release cannot be published to $GH_REPO."
+            exit 1
+          fi
+          tag="project-$GITHUB_REF_NAME"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/PSP-Projector.exe dist/psp-projector.prx --clobber
+          else
+            gh release create "$tag" dist/PSP-Projector.exe dist/psp-projector.prx \
+              --title "PSP-Projector $VERSION" --notes-file public-notes.md
+          fi

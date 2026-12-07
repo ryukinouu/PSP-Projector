@@ -141,13 +141,39 @@ P="$(pwd -W)"    # the project path in C:/... form
 # 1. plugin  ->  dist/psp-projector.prx
 MSYS_NO_PATHCONV=1 docker run --rm -v "$P:/src:ro" -v "$P/dist:/out" pspdev/pspdev sh /src/build-plugin.sh
 
-# 2. app (embeds the plugin)  ->  dist/PSP-Projector.exe
+# 2. app (embeds the plugin)  ->  dist/PSP-Projector.exe; -e VERSION=0.3.0 sets the version it shows
 docker build -t psp-projector-pc -f docker/Dockerfile.pc docker
 MSYS_NO_PATHCONV=1 docker run --rm -v "$P:/src:ro" -v "$P/dist:/out" psp-projector-pc sh /src/build-pc.sh
 
 # unit tests (plugin logic and app core, under AddressSanitizer / UBSan)
 MSYS_NO_PATHCONV=1 docker run --rm --security-opt seccomp=unconfined -v "$P:/src:ro" psp-projector-pc sh /src/tests/run-tests.sh
 ```
+
+The released plugin is built with a fixed `pspdev/pspdev` image (`PSPDEV_IMAGE` in
+[the workflow](.github/workflows/ci.yml)); with it the plugin builds byte for byte as released.
+
+## Releasing
+
+GitHub Actions builds the plugin and the app and runs the unit tests on every push. On Windows it
+also tries the plugin installer on a stand-in memory stick and starts the app in demo mode. Each
+run keeps the files it built.
+
+To release 0.3.0:
+
+1. Write the notes in `release-notes/v0.3.0.md` (the earlier ones show the layout; the checksums
+   are added for you) and commit them.
+2. Tag and push:
+   ```sh
+   git tag -a v0.3.0 -m "PSP-Projector 0.3.0"
+   git push origin v0.3.0
+   ```
+
+The tag's version goes into the About box and the exe's properties. The release appears in this
+repository and, as `project-v0.3.0`, in the public
+[raven-suite-releases](https://github.com/ryukinouu/raven-suite-releases), where Raven Suite
+installs PSP-Projector from; lines of the notes that link into this repository are left out
+there. Publishing there needs the secret `RELEASES_TOKEN`: a fine-grained token with
+*Contents: Read and write* on `ryukinouu/raven-suite-releases` only.
 
 ## Layout
 
@@ -158,6 +184,8 @@ pc/         Windows app (C++17, Direct2D, WASAPI); pc/src/core is portable and u
 tests/      unit tests; installer_check.cpp exercises the installer on a scratch folder,
             driver_check.cpp the driver setup on a made-up device (needs administrator rights)
 tools/      import checker for the plugin, icon generator
+release-notes/  the notes of each release
+.github/workflows/  build and tests on every push; a v* tag publishes a release
 ```
 
 ## License
