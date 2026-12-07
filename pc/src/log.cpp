@@ -20,7 +20,7 @@ DWORD g_t0 = 0;
 
 }  // namespace
 
-void log_enable()
+void log_enable(const wchar_t* file_name)
 {
     std::lock_guard<std::mutex> lock(g_m);
     if (g_file != INVALID_HANDLE_VALUE)
@@ -31,7 +31,7 @@ void log_enable()
     std::wstring dir = std::wstring(base) + L"\\PSP-Projector";
     CoTaskMemFree(base);
     CreateDirectoryW(dir.c_str(), nullptr);
-    g_file = CreateFileW((dir + L"\\log.txt").c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+    g_file = CreateFileW((dir + L"\\" + file_name).c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
     if (g_file == INVALID_HANDLE_VALUE)
         return;

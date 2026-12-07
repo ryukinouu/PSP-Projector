@@ -35,16 +35,22 @@ for you, so `PSP-Projector.exe` is all you need; the separate `.prx` is for inst
    `umd` loads the plugin for retail games, `homebrew` for homebrew apps (ARK's own launcher
    counts as homebrew too). With two lines either can be switched off on its own.
 2. **USB driver (once per PC).** While a game runs with the plugin, the PSP appears to Windows as
-   the device "PSP Type B". It needs the *libusb-win32* or the *WinUSB* driver. Start a game with
-   the cable connected, open the free tool [Zadig](https://zadig.akeo.ie), choose
-   Options → List All Devices, pick "PSP Type B", select libusb-win32 or WinUSB and press
-   Install Driver. A PC that was already set up for RemoteJoyLite has this driver and needs
-   nothing more.
+   the device "PSP Type B", which Windows has no driver for. The app notices and offers to set
+   one up: choose **Yes**, then **Yes** again in Windows' permission prompt. It uses WinUSB, the
+   USB driver that is part of Windows 10 and 11, so nothing is downloaded. Windows counts each
+   USB port as a separate device here, so if you later plug the PSP into another port, the app
+   asks once more.
+
+   A PC that was already set up for RemoteJoyLite or with Zadig needs nothing more: the app works
+   with both the *libusb-win32* and the *WinUSB* driver. To set the driver up by hand instead,
+   open the free tool [Zadig](https://zadig.akeo.ie), choose Options → List All Devices, pick
+   "PSP Type B", select WinUSB or libusb-win32 and press Install Driver.
 3. **Play.** Leave USB mode, start a game or a homebrew app, and connect the cable. The picture
    appears in the window within a few seconds.
 
 Windows may warn that the app is from an unknown publisher, because it is not code-signed.
-Choose *More info → Run anyway*.
+Choose *More info → Run anyway*. For the same reason, Windows' permission prompt for the driver
+names an unknown publisher.
 
 To remove the plugin, change `on` to `off` on its lines in `PLUGINS.TXT`, or delete the lines
 and the file.
@@ -57,6 +63,23 @@ game boots. This also happens with no plugin installed at all, so it is not caus
 PSP-Projector. It did not happen in testing when the cable was **connected after the game's first
 logo appeared**, so that is the recommended way to start. The stream starts as soon as the cable
 is in.
+
+### A game always shows a black screen and turns off
+
+If one game always stays black for about 20 seconds and the PSP then switches itself off, even
+without the cable and with plugins skipped (hold START while the game starts), switch off ARK's
+*Inferno cache* for that game. Put the PSP in USB mode, open
+`PSP\SAVEDATA\ARK_01234\SETTINGS.TXT` on the memory stick, and add a line at the end with the
+game's ID:
+
+```
+ULUS10336, infernocache, off
+```
+
+`ULUS10336` is Crisis Core (USA), which needed this on the test PSP; ARK's own file already has
+such lines for a few other games. The ID is printed on the UMD and its case (`ULUS-10336`; write
+it without the dash). Other games keep the cache. Whether this also explains the black screen
+with the cable connected (above) has not been tested yet.
 
 ## Using the app
 
@@ -86,7 +109,7 @@ Command-line options:
 - `PSP-Projector.exe --demo` runs the app with a built-in test picture and tone instead of a PSP,
   which is handy for setting up a Discord share.
 - `PSP-Projector.exe --log` writes a log to `%APPDATA%\PSP-Projector\log.txt`, useful when
-  reporting a problem.
+  reporting a problem. The driver setup then writes `driver-setup-log.txt` next to it.
 
 ## How the plugin stays out of the game's way
 
@@ -132,7 +155,8 @@ MSYS_NO_PATHCONV=1 docker run --rm --security-opt seccomp=unconfined -v "$P:/src
 protocol/   the wire format shared by both sides (one header)
 plugin/     PSP kernel plugin (C)
 pc/         Windows app (C++17, Direct2D, WASAPI); pc/src/core is portable and unit-tested
-tests/      unit tests; installer_check.cpp exercises the installer on a scratch folder
+tests/      unit tests; installer_check.cpp exercises the installer on a scratch folder,
+            driver_check.cpp the driver setup on a made-up device (needs administrator rights)
 tools/      import checker for the plugin, icon generator
 ```
 

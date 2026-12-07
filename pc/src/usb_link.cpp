@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "pspprojector_proto.h"
+#include "sysdll.h"
 
 namespace ppj {
 
@@ -308,6 +309,37 @@ private:
 
 /* ---- WinUSB --------------------------------------------------------------- */
 
+/* winusb.dll, from System32 only (see sysdll.h). */
+struct WinUsbApi {
+    decltype(&::WinUsb_Initialize) Initialize = nullptr;
+    decltype(&::WinUsb_Free) Free = nullptr;
+    decltype(&::WinUsb_AbortPipe) AbortPipe = nullptr;
+    decltype(&::WinUsb_ReadPipe) ReadPipe = nullptr;
+    decltype(&::WinUsb_WritePipe) WritePipe = nullptr;
+    decltype(&::WinUsb_GetOverlappedResult) GetOverlappedResult = nullptr;
+    bool ok = false;
+
+    bool load()
+    {
+        if (ok)
+            return true;
+#define PPJ_SYM(name) \
+        name = system_fn<decltype(name)>(L"winusb.dll", "WinUsb_" #name); \
+        if (name == nullptr) return false;
+        PPJ_SYM(Initialize)
+        PPJ_SYM(Free)
+        PPJ_SYM(AbortPipe)
+        PPJ_SYM(ReadPipe)
+        PPJ_SYM(WritePipe)
+        PPJ_SYM(GetOverlappedResult)
+#undef PPJ_SYM
+        ok = true;
+        return true;
+    }
+};
+
+WinUsbApi g_winusb;
+
 std::wstring winusb_device_path(const std::wstring& guid_text)
 {
     std::wstring path;
@@ -343,6 +375,8 @@ class WinUsbLink : public UsbLink {
 public:
     static std::unique_ptr<UsbLink> open(const std::wstring& guid_text)
     {
+        if (!g_winusb.load())
+            return nullptr;
         std::wstring path = winusb_device_path(guid_text);
         if (path.empty())
             return nullptr;
@@ -352,7 +386,7 @@ public:
         if (file == INVALID_HANDLE_VALUE)
             return nullptr;
         WINUSB_INTERFACE_HANDLE usb = nullptr;
-        if (!WinUsb_Initialize(file, &usb)) {
+        if (!g_winusb.Initialize(file, &usb)) {
             CloseHandle(file);
             return nullptr;
         }
@@ -371,15 +405,15 @@ public:
 
     ~WinUsbLink() override
     {
-        WinUsb_AbortPipe(usb_, PPJ_EP_IN);
-        WinUsb_AbortPipe(usb_, PPJ_EP_OUT);
+        g_winusb.AbortPipe(usb_, PPJ_EP_IN);
+        g_winusb.AbortPipe(usb_, PPJ_EP_OUT);
         for (int i = 0; i < kQueue; i++) {
             bool finished = true;
             if (pending_[i]) {
                 DWORD got = 0;
                 finished = WaitForSingleObject(ev_[i], 2000) == WAIT_OBJECT_0;
                 if (finished)
-                    WinUsb_GetOverlappedResult(usb_, &ol_[i], &got, FALSE);
+                    g_winusb.GetOverlappedResult(usb_, &ol_[i], &got, FALSE);
             }
             if (finished) {
                 delete[] buf_[i];
@@ -389,7 +423,7 @@ public:
         }
         if (wev_ != nullptr)
             CloseHandle(wev_);
-        WinUsb_Free(usb_);
+        g_winusb.Free(usb_);
         CloseHandle(file_);
     }
 
@@ -399,18 +433,18 @@ public:
         ol.hEvent = wev_;
         ResetEvent(wev_);
         DWORD sent = 0;
-        if (!WinUsb_WritePipe(usb_, PPJ_EP_OUT, (PUCHAR)data, (ULONG)len, nullptr, &ol)) {
+        if (!g_winusb.WritePipe(usb_, PPJ_EP_OUT, (PUCHAR)data, (ULONG)len, nullptr, &ol)) {
             if (GetLastError() != ERROR_IO_PENDING)
                 return false;
             if (WaitForSingleObject(wev_, (DWORD)timeout_ms) != WAIT_OBJECT_0) {
                 /* Give up, and wait until the cancelled request has really
                    finished: `ol` lives on this stack frame. */
-                WinUsb_AbortPipe(usb_, PPJ_EP_OUT);
+                g_winusb.AbortPipe(usb_, PPJ_EP_OUT);
                 WaitForSingleObject(wev_, INFINITE);
                 return false;
             }
         }
-        if (!WinUsb_GetOverlappedResult(usb_, &ol, &sent, FALSE))
+        if (!g_winusb.GetOverlappedResult(usb_, &ol, &sent, FALSE))
             return false;
         return (int)sent == len;
     }
@@ -423,7 +457,7 @@ public:
                 ol_[i] = OVERLAPPED();
                 ol_[i].hEvent = ev_[i];
                 ResetEvent(ev_[i]);
-                if (!WinUsb_ReadPipe(usb_, PPJ_EP_IN, buf_[i], kReadSize, nullptr, &ol_[i]) &&
+                if (!g_winusb.ReadPipe(usb_, PPJ_EP_IN, buf_[i], kReadSize, nullptr, &ol_[i]) &&
                     GetLastError() != ERROR_IO_PENDING)
                     return -1;
                 pending_[i] = true;
@@ -432,7 +466,7 @@ public:
         if (WaitForSingleObject(ev_[head_], (DWORD)timeout_ms) != WAIT_OBJECT_0)
             return 0;
         DWORD got = 0;
-        BOOL ok = WinUsb_GetOverlappedResult(usb_, &ol_[head_], &got, FALSE);
+        BOOL ok = g_winusb.GetOverlappedResult(usb_, &ol_[head_], &got, FALSE);
         pending_[head_] = false;
         if (!ok)
             return -1;

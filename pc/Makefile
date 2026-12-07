@@ -6,10 +6,10 @@ CXXFLAGS = -std=c++17 -O2 -Wall -Wextra -Werror \
            -DUNICODE -D_UNICODE -DNOMINMAX -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00 \
            -I../protocol -Isrc
 LDFLAGS  = -static -mwindows -municode -s
-LIBS     = -ld2d1 -ldwrite -ldwmapi -lsetupapi -lwinusb -lole32 -lshell32 -luuid -luser32 -lgdi32
+LIBS     = -lsetupapi -lole32 -lshell32 -luuid -luser32 -lgdi32
 
 SRCS = src/app.cpp src/session.cpp src/usb_link.cpp src/demo_link.cpp src/audio_out.cpp src/settings.cpp \
-       src/installer.cpp src/log.cpp src/core/parser.cpp src/core/pixels.cpp src/core/mixer.cpp src/core/util.cpp
+       src/installer.cpp src/driver_setup.cpp src/log.cpp src/core/parser.cpp src/core/pixels.cpp src/core/mixer.cpp src/core/util.cpp
 OBJS = $(SRCS:.cpp=.o) res/app.res.o
 
 PSP-Projector.exe: $(OBJS)

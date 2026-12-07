@@ -19,15 +19,18 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "audio_out.h"
 #include "core/util.h"
+#include "driver_setup.h"
 #include "installer.h"
 #include "log.h"
 #include "resource.h"
 #include "session.h"
 #include "settings.h"
+#include "sysdll.h"
 
 using namespace ppj;
 
@@ -37,6 +40,8 @@ const wchar_t kClassName[] = L"PSP-Projector.Window";
 const wchar_t kTitle[] = L"PSP-Projector";
 const UINT WM_APP_FRAME = WM_APP + 1;
 const UINT WM_APP_STATUS = WM_APP + 2;
+const UINT WM_APP_DRIVER_ASK = WM_APP + 3;      /* offer to set up the USB driver   */
+const UINT WM_APP_DRIVER_DONE = WM_APP + 4;     /* wParam: the helper's exit code   */
 const UINT_PTR kTimer = 1;
 const DWORD kOverlayHoldMs = 2500;
 
@@ -114,6 +119,11 @@ struct App {
     std::vector<PspDrive> drives;
     DWORD drives_checked = 0;
     const wchar_t* action_label = nullptr;
+
+    /* USB driver setup (driver_setup.h) */
+    bool driver_busy = false;   /* the elevated helper is running           */
+    bool driver_asked = false;  /* the automatic question was shown since
+                                   the last PSP that connected              */
 };
 
 App g;
@@ -370,9 +380,15 @@ bool state_card(std::wstring* title, std::wstring* body, const wchar_t** action)
         return true;
     }
     case LinkState::NoDriver:
-        *title = L"PSP found, but Windows has no driver for it";
-        *body = L"Install the WinUSB driver for the device \x201CPSP Type B\x201D with the free\n"
-                L"tool Zadig, then unplug the PSP and plug it in again.";
+        if (g.driver_busy) {
+            *title = L"Setting up the driver\x2026";
+            *body = L"If Windows asks for permission, choose Yes.";
+            return true;
+        }
+        *title = L"PSP found, but Windows has no driver for it yet";
+        *body = L"PSP-Projector can set up WinUSB, the USB driver that comes with Windows.\n"
+                L"Nothing is downloaded. Windows will ask for permission first.";
+        *action = L"Set up driver";
         return true;
     case LinkState::Opening:
         *title = L"Connecting\x2026";
@@ -428,7 +444,7 @@ std::wstring bar_text()
         return s;
     }
     case LinkState::StorageMode: return L"PSP in USB mode";
-    case LinkState::NoDriver: return L"Driver missing";
+    case LinkState::NoDriver: return g.driver_busy ? L"Setting up driver" : L"Driver missing";
     case LinkState::Opening: return L"Connecting";
     case LinkState::WaitingPlugin: return L"PSP connected";
     case LinkState::BadVersion: return L"Plugin needs updating";
@@ -850,6 +866,60 @@ void install_flow()
     redraw();
 }
 
+/* Set up WinUSB for the PSP through an elevated copy of the app. `ask`: the
+   app offers it on its own, so explain first; from the button, the card has
+   already explained and Windows' own prompt is the confirmation. */
+void driver_flow(bool ask)
+{
+    if (g.driver_busy)
+        return;
+    if (ask &&
+        MessageBoxW(g.hwnd,
+                    L"Your PSP is connected, but Windows doesn\x2019t have a driver for it yet.\n\n"
+                    L"PSP-Projector can set one up now: WinUSB, the USB driver that comes with Windows. "
+                    L"Nothing is downloaded.\n\n"
+                    L"Windows will ask for permission to make this change. Set up the driver now?",
+                    kTitle, MB_YESNO | MB_ICONQUESTION) != IDYES)
+        return;
+    if (g.st.state != LinkState::NoDriver)
+        return;                     /* unplugged while the question was open */
+
+    DWORD err = 0;
+    HANDLE proc = driver_setup_start(g.hwnd, &err);
+    if (proc == nullptr) {
+        ppj::log("driver setup not started, error 0x%08lX", (unsigned long)err);
+        if (err == ERROR_CANCELLED)
+            show_toast(L"Driver setup cancelled");
+        else
+            MessageBoxW(g.hwnd, driver_setup_message(err).c_str(), kTitle, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    g.driver_busy = true;
+    redraw();
+    HWND hwnd = g.hwnd;
+    std::thread([proc, hwnd] {
+        WaitForSingleObject(proc, INFINITE);
+        DWORD code = 0;
+        if (!GetExitCodeProcess(proc, &code))
+            code = GetLastError();
+        CloseHandle(proc);
+        PostMessageW(hwnd, WM_APP_DRIVER_DONE, (WPARAM)code, 0);
+    }).detach();
+}
+
+void driver_done(DWORD code)
+{
+    ppj::log("driver setup finished, result 0x%08lX", (unsigned long)code);
+    g.driver_busy = false;
+    if (code == kDriverOk) {
+        show_toast(L"Driver set up");
+    } else {
+        MessageBoxW(g.hwnd, driver_setup_message(code).c_str(), kTitle,
+                    MB_OK | (code == kDriverReboot || code == kDriverNoDevice ? MB_ICONINFORMATION : MB_ICONWARNING));
+    }
+    redraw();
+}
+
 void show_about()
 {
     MessageBoxW(g.hwnd,
@@ -1008,7 +1078,12 @@ void on_button(int id)
     case BTN_MUTE: on_command(ID_MUTE); break;
     case BTN_SHOT: on_command(ID_SHOT_SAVE); break;
     case BTN_FULL: on_command(ID_FULLSCREEN); break;
-    case BTN_ACTION: install_flow(); break;
+    case BTN_ACTION:
+        if (g.st.state == LinkState::NoDriver)
+            driver_flow(false);
+        else
+            install_flow();
+        break;
     case BTN_MENU: {
         const D2D1_RECT_F* rc = hit_rect(BTN_MENU);
         POINT p = { rc ? (LONG)rc->left : 0, rc ? (LONG)rc->bottom : 0 };
@@ -1028,6 +1103,17 @@ void pull_status()
     g.st = g.session->status();
     if (g.st.state == LinkState::StorageMode && (before != g.st.state || GetTickCount() - g.drives_checked > 2000))
         refresh_drives();
+    /* Offer the driver once, after giving Windows a moment to find one
+       itself (it does when one was set up before). Once a PSP got through,
+       a PSP without a driver is a new device for Windows (another USB port),
+       so it is offered again. */
+    if (g.st.state == LinkState::WaitingPlugin || g.st.state == LinkState::Streaming)
+        g.driver_asked = false;
+    if (g.st.state == LinkState::NoDriver && !g.driver_asked && !g.driver_busy &&
+        GetTickCount() - g.st.state_since >= 2500) {
+        g.driver_asked = true;
+        PostMessageW(g.hwnd, WM_APP_DRIVER_ASK, 0, 0);
+    }
 }
 
 void on_timer()
@@ -1133,6 +1219,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_STATUS:
         pull_status();
         redraw();
+        return 0;
+    case WM_APP_DRIVER_ASK:
+        if (g.st.state == LinkState::NoDriver)
+            driver_flow(true);
+        return 0;
+    case WM_APP_DRIVER_DONE:
+        driver_done((DWORD)wp);
         return 0;
 
     case WM_MOUSEMOVE: {
@@ -1304,7 +1397,9 @@ bool create_window()
         SetWindowPos(g.hwnd, nullptr, 0, 0, ww, wh, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 
     BOOL dark = TRUE;       /* dark title bar, where Windows supports it */
-    DwmSetWindowAttribute(g.hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+    auto set_attr = system_fn<HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD)>(L"dwmapi.dll", "DwmSetWindowAttribute");
+    if (set_attr != nullptr)
+        set_attr(g.hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
     return true;
 }
 
@@ -1312,6 +1407,14 @@ bool create_window()
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
 {
+    /* The elevated driver setup helper (driver_setup.h): no window, and it
+       must not bow out to the running copy that started it. */
+    if (wcsstr(GetCommandLineW(), L"--install-winusb") != nullptr) {
+        if (wcsstr(GetCommandLineW(), L"--log") != nullptr)
+            log_enable(L"driver-setup-log.txt");
+        return (int)driver_setup_main();
+    }
+
     /* One window is enough: a second start just brings the first forward. */
     HANDLE once = CreateMutexW(nullptr, TRUE, L"PSP-Projector.SingleInstance");
     if (once != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1341,8 +1444,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         g.prx_size = g.prx ? SizeofResource(inst, res) : 0;
     }
 
-    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&g.d2d);
-    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&g.dw);
+    auto d2d_create = system_fn<HRESULT(WINAPI*)(D2D1_FACTORY_TYPE, REFIID, const D2D1_FACTORY_OPTIONS*, void**)>(
+        L"d2d1.dll", "D2D1CreateFactory");
+    auto dw_create = system_fn<HRESULT(WINAPI*)(DWRITE_FACTORY_TYPE, REFIID, IUnknown**)>(
+        L"dwrite.dll", "DWriteCreateFactory");
+    if (d2d_create != nullptr)
+        d2d_create(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory), nullptr, (void**)&g.d2d);
+    if (dw_create != nullptr)
+        dw_create(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown**)&g.dw);
 
     if (g.d2d == nullptr || !create_window()) {
         MessageBoxW(nullptr, L"PSP-Projector could not start its window (Direct2D is unavailable).", kTitle,
