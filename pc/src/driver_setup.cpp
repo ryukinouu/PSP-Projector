@@ -23,6 +23,8 @@ const GUID kUsbDeviceClass = { 0x88bae032, 0x5a81, 0x49f0, { 0xbc, 0x3d, 0xa4, 0
 const wchar_t kUsbDeviceClassText[] = L"{88BAE032-5A81-49F0-BC3D-A4FF138216D6}";
 
 const wchar_t kStreamHwId[] = L"usb\\vid_054c&pid_01c9";
+/* The PSP next to PSP-Connect: one device, PSP-Connect's product ID, an interface each. */
+const wchar_t kSharedHwId[] = L"usb\\vid_054c&pid_c0e0";
 
 typedef BOOL(WINAPI* DiInstallDeviceFn)(HWND, HDEVINFO, PSP_DEVINFO_DATA, PSP_DRVINFO_DATA_W, DWORD, PBOOL);
 typedef DWORD(WINAPI* WaitNoPendingFn)(DWORD);
@@ -93,6 +95,12 @@ bool is_stream_device(HDEVINFO set, SP_DEVINFO_DATA* dev)
         std::wstring l = lower(id);
         if (l == base || l.compare(0, base.size() + 5, base + L"&rev_") == 0)
             return true;
+        /* Our interface of the device shared with PSP-Connect (subclass 1, protocol FF). */
+        if (l.compare(0, wcslen(kSharedHwId), kSharedHwId) == 0 && l.find(L"&mi_") != std::wstring::npos) {
+            for (const std::wstring& c : property_list(set, dev, SPDRP_COMPATIBLEIDS))
+                if (lower(c).find(L"subclass_01&prot_ff") != std::wstring::npos)
+                    return true;
+        }
     }
     return false;
 }

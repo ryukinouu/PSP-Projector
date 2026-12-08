@@ -16,6 +16,12 @@ namespace ppj {
 namespace {
 
 const wchar_t kStreamId[] = L"vid_054c&pid_01c9";
+/*
+ * Next to PSP-Connect, the PSP is one composite device with PSP-Connect's
+ * product ID and two interfaces; ours is the one with subclass 1, protocol FF.
+ */
+const wchar_t kSharedId[] = L"vid_054c&pid_c0e0&mi_";
+const wchar_t kOurInterface[] = L"subclass_01&prot_ff";
 /* PSP in "USB Connection" mode: older models report 01C8, newer 02D2. */
 const wchar_t* const kStorageIds[] = { L"vid_054c&pid_01c8", L"vid_054c&pid_02d2" };
 
@@ -72,6 +78,14 @@ std::wstring device_interface_guid(HDEVINFO set, SP_DEVINFO_DATA* dev)
     return out;
 }
 
+/* Our device: the PSP on its own (01C9), or our interface of the shared device. */
+bool is_stream_node(HDEVINFO set, SP_DEVINFO_DATA* dev, const std::wstring& ids)
+{
+    if (ids.find(kSharedId) != std::wstring::npos)
+        return lower(reg_property(set, dev, SPDRP_COMPATIBLEIDS)).find(kOurInterface) != std::wstring::npos;
+    return ids.find(kStreamId) != std::wstring::npos;
+}
+
 /* Scan the present USB devices for the stream device and for storage mode. */
 void scan(Found* stream, bool* storage)
 {
@@ -82,7 +96,7 @@ void scan(Found* stream, bool* storage)
     dev.cbSize = sizeof(dev);
     for (DWORD i = 0; SetupDiEnumDeviceInfo(set, i, &dev); i++) {
         std::wstring ids = lower(reg_property(set, &dev, SPDRP_HARDWAREID));
-        if (ids.find(kStreamId) != std::wstring::npos) {
+        if (is_stream_node(set, &dev, ids)) {
             if (stream && !stream->present) {
                 stream->present = true;
                 stream->service = reg_property(set, &dev, SPDRP_SERVICE);
@@ -317,6 +331,8 @@ struct WinUsbApi {
     decltype(&::WinUsb_ReadPipe) ReadPipe = nullptr;
     decltype(&::WinUsb_WritePipe) WritePipe = nullptr;
     decltype(&::WinUsb_GetOverlappedResult) GetOverlappedResult = nullptr;
+    decltype(&::WinUsb_QueryInterfaceSettings) QueryInterfaceSettings = nullptr;
+    decltype(&::WinUsb_QueryPipe) QueryPipe = nullptr;
     bool ok = false;
 
     bool load()
@@ -332,6 +348,8 @@ struct WinUsbApi {
         PPJ_SYM(ReadPipe)
         PPJ_SYM(WritePipe)
         PPJ_SYM(GetOverlappedResult)
+        PPJ_SYM(QueryInterfaceSettings)
+        PPJ_SYM(QueryPipe)
 #undef PPJ_SYM
         ok = true;
         return true;
@@ -339,6 +357,30 @@ struct WinUsbApi {
 };
 
 WinUsbApi g_winusb;
+
+/*
+ * The interface's bulk IN and first bulk OUT endpoint. Next to PSP-Connect the
+ * PSP numbers the endpoints itself, so they may differ from PPJ_EP_IN/OUT.
+ */
+void find_pipes(WINUSB_INTERFACE_HANDLE usb, UCHAR* in, UCHAR* out)
+{
+    USB_INTERFACE_DESCRIPTOR desc = {};
+    if (!g_winusb.QueryInterfaceSettings(usb, 0, &desc))
+        return;
+    bool have_in = false, have_out = false;
+    for (UCHAR i = 0; i < desc.bNumEndpoints; i++) {
+        WINUSB_PIPE_INFORMATION pipe = {};
+        if (!g_winusb.QueryPipe(usb, 0, i, &pipe) || pipe.PipeType != UsbdPipeTypeBulk)
+            continue;
+        if ((pipe.PipeId & 0x80) && !have_in) {
+            *in = pipe.PipeId;
+            have_in = true;
+        } else if (!(pipe.PipeId & 0x80) && !have_out) {
+            *out = pipe.PipeId;
+            have_out = true;
+        }
+    }
+}
 
 std::wstring winusb_device_path(const std::wstring& guid_text)
 {
@@ -362,7 +404,8 @@ std::wstring winusb_device_path(const std::wstring& guid_text)
         if (!SetupDiGetDeviceInterfaceDetailW(set, &ifc, detail, need, nullptr, nullptr))
             continue;
         std::wstring p = detail->DevicePath;
-        if (lower(p).find(kStreamId) != std::wstring::npos) {
+        /* Only our interface registers our GUID, so either form is ours. */
+        if (lower(p).find(kStreamId) != std::wstring::npos || lower(p).find(kSharedId) != std::wstring::npos) {
             path = p;
             break;
         }
@@ -391,6 +434,7 @@ public:
             return nullptr;
         }
         std::unique_ptr<WinUsbLink> link(new WinUsbLink(file, usb));
+        find_pipes(usb, &link->ep_in_, &link->ep_out_);
         for (int i = 0; i < kQueue; i++) {
             link->ev_[i] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             link->buf_[i] = new uint8_t[kReadSize];
@@ -405,8 +449,8 @@ public:
 
     ~WinUsbLink() override
     {
-        g_winusb.AbortPipe(usb_, PPJ_EP_IN);
-        g_winusb.AbortPipe(usb_, PPJ_EP_OUT);
+        g_winusb.AbortPipe(usb_, ep_in_);
+        g_winusb.AbortPipe(usb_, ep_out_);
         for (int i = 0; i < kQueue; i++) {
             bool finished = true;
             if (pending_[i]) {
@@ -433,13 +477,13 @@ public:
         ol.hEvent = wev_;
         ResetEvent(wev_);
         DWORD sent = 0;
-        if (!g_winusb.WritePipe(usb_, PPJ_EP_OUT, (PUCHAR)data, (ULONG)len, nullptr, &ol)) {
+        if (!g_winusb.WritePipe(usb_, ep_out_, (PUCHAR)data, (ULONG)len, nullptr, &ol)) {
             if (GetLastError() != ERROR_IO_PENDING)
                 return false;
             if (WaitForSingleObject(wev_, (DWORD)timeout_ms) != WAIT_OBJECT_0) {
                 /* Give up, and wait until the cancelled request has really
                    finished: `ol` lives on this stack frame. */
-                g_winusb.AbortPipe(usb_, PPJ_EP_OUT);
+                g_winusb.AbortPipe(usb_, ep_out_);
                 WaitForSingleObject(wev_, INFINITE);
                 return false;
             }
@@ -457,7 +501,7 @@ public:
                 ol_[i] = OVERLAPPED();
                 ol_[i].hEvent = ev_[i];
                 ResetEvent(ev_[i]);
-                if (!g_winusb.ReadPipe(usb_, PPJ_EP_IN, buf_[i], kReadSize, nullptr, &ol_[i]) &&
+                if (!g_winusb.ReadPipe(usb_, ep_in_, buf_[i], kReadSize, nullptr, &ol_[i]) &&
                     GetLastError() != ERROR_IO_PENDING)
                     return -1;
                 pending_[i] = true;
@@ -484,6 +528,8 @@ private:
 
     HANDLE file_;
     WINUSB_INTERFACE_HANDLE usb_;
+    UCHAR ep_in_ = PPJ_EP_IN;
+    UCHAR ep_out_ = PPJ_EP_OUT;
     OVERLAPPED ol_[kQueue] = {};
     HANDLE ev_[kQueue] = {};
     uint8_t* buf_[kQueue] = {};
@@ -506,6 +552,13 @@ UsbProbe usb_probe()
     scan(&f, &p.storage_mode);
     p.stream_device = f.present;
     p.driver = f.service;
+    /*
+     * WinUSB that Windows chose by itself (the PSP shared with PSP-Connect)
+     * may come without our interface GUID, and cannot be opened without it:
+     * report no driver, so the app offers its setup, which writes the GUID.
+     */
+    if (lower(f.service) == L"winusb" && f.interface_guid.empty())
+        p.driver.clear();
     return p;
 }
 

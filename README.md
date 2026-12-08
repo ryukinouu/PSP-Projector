@@ -99,7 +99,8 @@ Settings worth knowing:
   picture unchanged, at twice the data.
 - **Smoothness** – how much the plugin may compete with the game for processor time.
   *Automatic* starts with the game always going first and only raises the plugin's share if the
-  stream is clearly starved.
+  stream is clearly starved. If a game's sound stutters in heavy scenes such as cutscenes, choose
+  *Game first*: the game keeps all the processor time it wants, and the picture skips frames there.
 - **Sound delay** – a longer delay tolerates more hiccups before the sound crackles.
 - **Advanced → Let the plugin use game memory** – only for PSPs with little spare memory
   (PSP-1000) when the app reports that there is no memory for video. Off by default.
@@ -125,6 +126,11 @@ Command-line options:
   memory in the cache for the game to find.
 - A frame copied while the game swapped buffers is dropped and captured again at once. Only
   if that keeps happening is one sent anyway, so the picture never freezes.
+
+PSP-Connect (online ad hoc play over the same cable) shares the USB port with the plugin: the
+PSP then shows up on the PC as one device with a part for each app, and both run at once. When
+a game enters its network mode, the picture pauses for a few seconds while PSP-Connect starts
+the network.
 
 Limits: games and homebrew that use the USB port themselves (cameras, microphones, GPS, USB
 storage modes of file managers and of ARK's launcher) cannot use it while the plugin is loaded; the XMB and PS1 games
