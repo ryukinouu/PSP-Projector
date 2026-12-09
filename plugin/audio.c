@@ -1,6 +1,6 @@
 #include <pspkernel.h>
 #include <pspsdk.h>
-#include <systemctrl.h>
+#include "sysctrl.h"
 #include <string.h>
 #include "../protocol/pspprojector_proto.h"
 #include "ring.h"
