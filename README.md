@@ -103,6 +103,15 @@ Settings worth knowing:
   the game shows fewer pictures for it: a game that needs the whole processor keeps it, and the
   stream skips frames there. If a game's sound stutters in heavy scenes such as cutscenes, choose
   *Game first*: the plugin then never runs ahead of the game.
+- **Scaling** – how the picture is enlarged. *Sharp pixels* keeps every pixel crisp and evenly
+  sized; *Smooth* blends them. With [Raven Suite Pro](#raven-suite-pro) there are two more:
+  *Upscaled* (AMD FidelityFX Super Resolution 1: finer edges, for 3D games) and *Pixel art*
+  (rounds off the stair-steps of diagonal lines, for 2D games).
+- **Frame generation** (Raven Suite Pro) – a game that shows 30 or 20 pictures a second is shown
+  at 60: the pictures in between are made on the PC from the two around them, following what
+  moved. Each picture lands on a refresh of the screen. The picture is then seen about a
+  sixtieth of a second later, and the sound is held back as long. A cut to another scene gets
+  nothing in between.
 - **Sound delay** – a longer delay tolerates more hiccups before the sound crackles.
 - **Advanced → Let the plugin use game memory** – only for PSPs with little spare memory
   (PSP-1000) when the app reports that there is no memory for video. Off by default.
@@ -119,6 +128,27 @@ Command-line options:
   cache, as versions before 0.3.2 did. It is slower, and there in case a game's picture ever
   comes out wrong. `--compare-reads` switches between the two ways every 15 seconds, so a log
   shows what each costs in a game.
+- `PSP-Projector.exe --render-test FOLDER` tries the Pro pictures without a window or a PSP: it
+  draws made-up game pictures, saves what came out as PNG files in `FOLDER` and writes
+  `report.txt` with how close the pictures made in between are to the true ones. `--warp` uses
+  Windows' software renderer instead of the graphics card.
+
+## Raven Suite Pro
+
+*Upscaled*, *Pixel art* and *Frame generation* are part of Raven Suite Pro, the thank-you for
+people who support the project. A supporter enters their key once in Raven Suite (the app that
+installs PSP-Projector). Raven Suite then keeps a small signed file,
+`%APPDATA%\Raven Suite\entitlement.json`, that names this PC and the features and is good for 30
+days; Raven Suite renews it while the PC is online now and then.
+
+PSP-Projector only reads that file and checks its signature (Ed25519, with the public key in
+[`pc/src/pro.cpp`](pc/src/pro.cpp)): it sends nothing anywhere. Without Pro the window is drawn
+exactly as before, with Direct2D. With a Pro picture or frame generation on, it is drawn with
+Direct3D 11 (shaders compiled when first used), and the controls on top with Direct2D as
+always. If this PC's graphics cannot do that, the app says so and goes back to the plain picture.
+
+For trying the Pro features without an entitlement, the app can be built with
+`-e PRO_UNLOCKED=1` (never for a release; the build refuses it for a plain version number).
 
 ## How the plugin stays out of the game's way
 
@@ -208,7 +238,8 @@ there. Publishing there needs the secret `RELEASES_TOKEN`: a fine-grained token 
 ```
 protocol/   the wire format shared by both sides (one header)
 plugin/     PSP kernel plugin (C)
-pc/         Windows app (C++17, Direct2D, WASAPI); pc/src/core is portable and unit-tested
+pc/         Windows app (C++17, Direct2D, Direct3D 11, WASAPI); pc/src/core is portable and
+            unit-tested; pc/res has AMD's FSR 1 shader headers
 tests/      unit tests; installer_check.cpp exercises the installer on a scratch folder,
             driver_check.cpp the driver setup on a made-up device (needs administrator rights)
 tools/      import checker for the plugin, icon generator
@@ -219,3 +250,8 @@ release-notes/  the notes of each release
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+The *Upscaled* picture uses AMD FidelityFX Super Resolution 1 (`pc/res/ffx_a.h`,
+`pc/res/ffx_fsr1.h`; © 2021 Advanced Micro Devices, Inc., MIT licence, see
+[`pc/res/ffx-license.txt`](pc/res/ffx-license.txt)). The signature check
+(`pc/src/core/ed25519.cpp`) is made from TweetNaCl, which is in the public domain.

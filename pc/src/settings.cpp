@@ -41,6 +41,8 @@ void Settings::load()
     muted = get(L"Muted", muted) != 0;
     sharp = get(L"Sharp", sharp) != 0;
     whole_number = get(L"WholeNumber", whole_number) != 0;
+    upscale = clampi(get(L"Upscale", upscale), 0, 2);
+    frame_gen = get(L"FrameGeneration", frame_gen) != 0;
     always_on_top = get(L"AlwaysOnTop", always_on_top) != 0;
     show_stats = get(L"ShowStats", show_stats) != 0;
     audio_delay_ms = clampi(get(L"AudioDelayMs", audio_delay_ms), 10, 300);
@@ -66,6 +68,8 @@ void Settings::save() const
     put(L"Muted", muted);
     put(L"Sharp", sharp);
     put(L"WholeNumber", whole_number);
+    put(L"Upscale", upscale);
+    put(L"FrameGeneration", frame_gen);
     put(L"AlwaysOnTop", always_on_top);
     put(L"ShowStats", show_stats);
     put(L"AudioDelayMs", audio_delay_ms);

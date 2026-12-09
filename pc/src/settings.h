@@ -17,6 +17,10 @@ struct Settings {
     bool muted = false;
     bool sharp = true;              /* crisp pixels instead of smooth blur  */
     bool whole_number = false;      /* only enlarge by whole factors        */
+    /* Raven Suite Pro; without it they stay as set and do nothing. */
+    int upscale = 0;                /* 0 as `sharp` says, 1 upscaled,
+                                       2 pixel art                          */
+    bool frame_gen = false;         /* pictures made between the frames     */
     bool always_on_top = false;
     bool show_stats = false;
     int audio_delay_ms = 40;

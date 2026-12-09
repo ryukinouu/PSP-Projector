@@ -87,7 +87,8 @@ public:
     Status status();
 
     /* Copy the newest frame if it is newer than *serial. */
-    bool get_frame(std::vector<uint32_t>* pixels, int* w, int* h, uint64_t* serial);
+    bool get_frame(std::vector<uint32_t>* pixels, int* w, int* h, uint64_t* serial,
+                   uint32_t* psp_us = nullptr);
 
 private:
     void thread_main();
@@ -118,6 +119,7 @@ private:
     std::vector<uint32_t> frame_;
     int frame_w_ = 0, frame_h_ = 0;
     uint64_t frame_serial_ = 0;
+    uint32_t frame_psp_us_ = 0;     /* when the PSP copied it (its clock)   */
     std::atomic<bool> frame_posted_{false};
 
     /* Session thread only. */

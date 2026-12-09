@@ -222,7 +222,10 @@ private:
             next_audio_ += (double)kAudioFrames / 44100.0;
         }
         if ((flags_ & PPJ_START_VIDEO) && next_frame_ <= now) {
-            put_frame(now);
+            /* Stamped with the moment it was due, as the PSP stamps a frame
+               with the moment it copied it; like there, it reaches the PC a
+               little later. */
+            put_frame(next_frame_);
             next_frame_ += fps_div_ / 60.0;
             if (next_frame_ < now)
                 next_frame_ = now;

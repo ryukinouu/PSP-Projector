@@ -7,6 +7,11 @@ IDI_APP ICON "app.ico"
 /* The PSP plugin, so the app can install it on a memory stick. */
 IDR_PLUGIN RCDATA "psp-projector.prx"
 
+/* AMD FidelityFX Super Resolution 1 (MIT licence: ffx-license.txt), for the
+   "Upscaled" picture. Compiled by Direct3D when that is first used. */
+IDR_FFX_A RCDATA "ffx_a.h"
+IDR_FFX_FSR1 RCDATA "ffx_fsr1.h"
+
 CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO

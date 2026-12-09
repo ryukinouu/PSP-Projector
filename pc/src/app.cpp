@@ -23,14 +23,19 @@
 #include <vector>
 
 #include "audio_out.h"
+#include "core/pacing.h"
 #include "core/util.h"
 #include "driver_setup.h"
+#include "gfx.h"
 #include "installer.h"
 #include "log.h"
+#include "pro.h"
+#include "render_test.h"
 #include "resource.h"
 #include "session.h"
 #include "settings.h"
 #include "sysdll.h"
+#include "ticker.h"
 #include "version.h"
 
 using namespace ppj;
@@ -43,18 +48,23 @@ const UINT WM_APP_FRAME = WM_APP + 1;
 const UINT WM_APP_STATUS = WM_APP + 2;
 const UINT WM_APP_DRIVER_ASK = WM_APP + 3;      /* offer to set up the USB driver   */
 const UINT WM_APP_DRIVER_DONE = WM_APP + 4;     /* wParam: the helper's exit code   */
+const UINT WM_APP_TICK = WM_APP + 5;            /* the next picture (ticker.h)      */
 const UINT_PTR kTimer = 1;
 const DWORD kOverlayHoldMs = 2500;
+/* Frame generation shows a frame about this much later (one picture goes
+   before it, and it waits for the screen): the sound is held back as long. */
+const int kFrameGenSoundMs = 25;
 
 enum {
     ID_FPS_60 = 100, ID_FPS_30, ID_FPS_20, ID_FPS_15,
     ID_COLOR_16 = 110, ID_COLOR_32,
-    ID_SCALE_SHARP = 120, ID_SCALE_SMOOTH, ID_SCALE_WHOLE,
+    ID_SCALE_SHARP = 120, ID_SCALE_SMOOTH, ID_SCALE_WHOLE, ID_SCALE_UPSCALED, ID_SCALE_PIXELART,
     ID_PRIO_AUTO = 130, ID_PRIO_GAME, ID_PRIO_BALANCED, ID_PRIO_STREAM,
     ID_DELAY_SHORT = 140, ID_DELAY_NORMAL, ID_DELAY_SAFE,
     ID_SIZE_1 = 150, ID_SIZE_2, ID_SIZE_3, ID_SIZE_4,
     ID_TOPMOST = 160, ID_STATS, ID_FULLSCREEN, ID_SHOT_SAVE, ID_SHOT_COPY, ID_SHOT_FOLDER, ID_MUTE,
-    ID_USERMEM = 170, ID_INSTALL, ID_ABOUT
+    ID_USERMEM = 170, ID_INSTALL, ID_ABOUT,
+    ID_FRAMEGEN = 180
 };
 
 enum { BTN_NONE = 0, BTN_MUTE, BTN_SLIDER, BTN_SHOT, BTN_FULL, BTN_MENU, BTN_ACTION };
@@ -84,7 +94,9 @@ struct App {
     /* Drawing */
     ID2D1Factory* d2d = nullptr;
     IDWriteFactory* dw = nullptr;
-    ID2D1HwndRenderTarget* rt = nullptr;
+    ID2D1RenderTarget* rt = nullptr;            /* where the interface is drawn: hwnd_rt,
+                                                   or the Direct3D picture's (gfx)    */
+    ID2D1HwndRenderTarget* hwnd_rt = nullptr;
     ID2D1SolidColorBrush* brush = nullptr;
     ID2D1Bitmap* frame_bmp = nullptr;
     ID2D1BitmapRenderTarget* pre_rt = nullptr;
@@ -100,6 +112,22 @@ struct App {
     int bmp_w = 0, bmp_h = 0;
     uint64_t serial = 0;
     bool bmp_dirty = false;
+    uint32_t frame_psp_us = 0;  /* when the PSP copied it (its clock)       */
+
+    /* Raven Suite Pro (pro.h): the Direct3D picture, used while one of its
+       features is on, and frame generation's timing. */
+    Pro pro;
+    std::unique_ptr<Gfx> gfx;
+    bool gfx_dirty = false;     /* the newest frame is not in it yet        */
+    bool gfx_off = false;       /* it does not work on this PC              */
+    int gfx_lost = 0;           /* times in a row it had to be made again   */
+    FramePacer pacer;
+    Ticker ticker;
+    FrameLook look = {};
+    bool have_look = false;
+    uint64_t made_seen = 0;     /* for "pictures made a second"             */
+    DWORD made_at = 0;
+    float made_rate = 0;
 
     /* Interaction */
     std::vector<Hit> hits;
@@ -214,29 +242,125 @@ void make_formats()
         g.tf_bar->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 }
 
+/* ---- Raven Suite Pro: which picture, drawn by what --------------------------------- */
+
+/* The picture the settings ask for, as far as this PC may show it. */
+Filter picture_filter()
+{
+    if (g.pro.upscaling && g.cfg.upscale == 1)
+        return Filter::Upscaled;
+    if (g.pro.upscaling && g.cfg.upscale == 2)
+        return Filter::PixelArt;
+    return g.cfg.sharp ? Filter::Sharp : Filter::Smooth;
+}
+
+bool frame_gen_on()
+{
+    return g.pro.frame_generation && g.cfg.frame_gen && !g.gfx_off;
+}
+
+/* True while the Direct3D picture draws the window. Without a Pro feature
+   in use, the window is drawn exactly as it always was. */
+bool want_gfx()
+{
+    Filter f = picture_filter();
+    return !g.gfx_off && (frame_gen_on() || f == Filter::Upscaled || f == Filter::PixelArt);
+}
+
+void redraw();
+
+/* After a change of the settings, or of what Pro allows on this PC. */
+void apply_picture()
+{
+    const bool gen = frame_gen_on();
+    if (gen && !g.ticker.running())
+        g.ticker.start(g.hwnd, WM_APP_TICK);
+    else if (!gen && g.ticker.running())
+        g.ticker.stop();
+    if (g.gfx != nullptr)
+        g.gfx->set_motion(gen);
+    g.pacer.reset();
+    g.have_look = false;
+    g.made_seen = 0;
+    g.made_rate = 0;
+    g.mixer.set_target_ms(g.cfg.audio_delay_ms + (gen ? kFrameGenSoundMs : 0));
+    if (g.hwnd != nullptr)
+        redraw();
+}
+
 void discard_target()
 {
     release(g.pre_rt);
     release(g.frame_bmp);
     release(g.brush);
-    release(g.rt);
+    if (g.gfx != nullptr)
+        g.gfx->drop_ui();           /* g.rt was its */
+    else
+        release(g.hwnd_rt);
+    g.rt = nullptr;
+    g.hwnd_rt = nullptr;
     g.bmp_w = g.bmp_h = 0;
     g.pre_w = g.pre_h = 0;
 }
 
+void drop_gfx()
+{
+    discard_target();
+    g.gfx.reset();
+    g.gfx_dirty = true;
+}
+
+/* The Direct3D picture cannot be used on this PC: the plain one from now on. */
+void gfx_failed(const std::string& why)
+{
+    log("gfx: given up: %s", why.c_str());
+    drop_gfx();
+    g.gfx_off = true;
+    apply_picture();
+    g.toast = L"This PC's graphics cannot draw that picture: the plain one is shown";
+    g.toast_until = GetTickCount() + 6000;
+}
+
 bool ensure_target()
 {
+    if ((g.gfx != nullptr) != want_gfx())
+        drop_gfx();                 /* the other way of drawing from now on */
     if (g.rt != nullptr)
         return true;
     if (g.d2d == nullptr)
         return false;
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
-    D2D1_HWND_RENDER_TARGET_PROPERTIES hprops = D2D1::HwndRenderTargetProperties(
-        g.hwnd, D2D1::SizeU((UINT32)g.cw, (UINT32)g.ch), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-    if (FAILED(g.d2d->CreateHwndRenderTarget(&props, &hprops, &g.rt)))
-        return false;
+    if (want_gfx()) {
+        if (g.gfx == nullptr) {
+            std::string why;
+            g.gfx = Gfx::create(false, &why);
+            if (g.gfx != nullptr && !g.gfx->attach(g.hwnd, g.cw, g.ch)) {
+                why = "no picture for the window";
+                g.gfx.reset();
+            }
+            if (g.gfx == nullptr) {
+                gfx_failed(why);
+                return ensure_target();
+            }
+            g.gfx->set_motion(frame_gen_on());
+            g.gfx_dirty = true;
+            g.have_look = false;
+            g.pacer.reset();
+        }
+        g.rt = g.gfx->ui(g.d2d);
+        if (g.rt == nullptr) {
+            gfx_failed("nothing to draw the controls on");
+            return ensure_target();
+        }
+    } else {
+        D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
+        D2D1_HWND_RENDER_TARGET_PROPERTIES hprops = D2D1::HwndRenderTargetProperties(
+            g.hwnd, D2D1::SizeU((UINT32)g.cw, (UINT32)g.ch), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
+        if (FAILED(g.d2d->CreateHwndRenderTarget(&props, &hprops, &g.hwnd_rt)))
+            return false;
+        g.rt = g.hwnd_rt;
+    }
     D2D1_COLOR_F white = { 1, 1, 1, 1 };
     if (FAILED(g.rt->CreateSolidColorBrush(&white, nullptr, &g.brush))) {
         discard_target();
@@ -327,6 +451,71 @@ void draw_picture(float opacity)
         g.rt->DrawBitmap(g.frame_bmp, &dst, opacity, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, nullptr);
     }
 }
+
+/* Give the Direct3D picture the newest frame, and frame generation its turn. */
+void feed_gfx()
+{
+    if (g.gfx == nullptr || !g.gfx_dirty || g.frame.empty() || g.fw <= 0)
+        return;
+    g.gfx_dirty = false;
+    const bool gen = frame_gen_on();
+    bool follows = false;
+    if (gen) {
+        /* A cut to another scene has nothing in between. */
+        FrameLook look = frame_look(g.frame.data(), g.fw, g.fh);
+        follows = g.have_look && frames_follow(g.look, look);
+        g.look = look;
+        g.have_look = true;
+    }
+    g.gfx->push_frame(g.frame.data(), g.fw, g.fh, follows);
+    if (gen)
+        g.pacer.on_frame(g.frame_psp_us, g.gfx->can_interpolate());
+}
+
+void draw_picture_gfx(float opacity, const float behind[3])
+{
+    feed_gfx();
+    D2D1_RECT_F dst = picture_rect();
+    Gfx::Picture p;
+    p.x = dst.left;
+    p.y = dst.top;
+    p.w = dst.right - dst.left;
+    p.h = dst.bottom - dst.top;
+    p.filter = picture_filter();
+    p.opacity = opacity;
+    p.behind[0] = behind[0];
+    p.behind[1] = behind[1];
+    p.behind[2] = behind[2];
+    p.t = frame_gen_on() && streaming() ? g.pacer.t() : 1.0f;
+    g.gfx->draw(p);
+}
+
+#ifdef PPJ_PRO_UNLOCKED
+/* Test builds started with --log: two pictures of the window, one after the
+   other, as files in the temporary folder (what was drawn, not the screen). */
+void test_picture()
+{
+    static int count = 0;
+    if (!log_enabled() || !streaming())
+        return;
+    count++;
+    if (count != 240 && count != 241)
+        return;
+    std::vector<uint32_t> px;
+    wchar_t dir[MAX_PATH];
+    if (!g.gfx->read(&px) || GetTempPathW(MAX_PATH, dir) == 0)
+        return;
+    std::vector<uint8_t> png = png_encode(px.data(), g.gfx->width(), g.gfx->height());
+    std::wstring path = std::wstring(dir) + (count == 240 ? L"psp-projector-window-a.png" : L"psp-projector-window-b.png");
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD put = 0;
+    if (f != INVALID_HANDLE_VALUE) {
+        WriteFile(f, png.data(), (DWORD)png.size(), &put, nullptr);
+        CloseHandle(f);
+    }
+    log("test: picture %d saved, t=%.2f", count, (double)g.pacer.t());
+}
+#endif
 
 /* ---- text for the current state ------------------------------------------------ */
 
@@ -462,6 +651,15 @@ std::wstring stats_text()
     AudioMixer::Stats a = g.mixer.stats();
     std::wstring t;
     t += fmt(L"picture  %.1f fps   %.2f MB/s   %d\x00D7%d\n", s.fps, s.mbps, g.fw, g.fh);
+    if (g.gfx != nullptr) {
+        Filter f = picture_filter();
+        t += fmt(L"window   Direct3D   %ls", f == Filter::Upscaled ? L"upscaled" : f == Filter::PixelArt ? L"pixel art"
+                                             : f == Filter::Sharp ? L"sharp" : L"smooth");
+        if (frame_gen_on())
+            t += fmt(L"   %.0f pictures a second made in between%ls   left out %llu", g.made_rate,
+                     g.ticker.with_screen() ? L"" : L" (own clock)", (unsigned long long)g.pacer.skipped());
+        t += L"\n";
+    }
     if (s.have_stats) {
         t += fmt(L"psp      grab %.1f ms   send %.1f ms   skipped %u   priority %d%ls\n",
                  s.stats.capture_us / 1000.0, s.stats.send_us / 1000.0,
@@ -625,7 +823,10 @@ void draw_card()
 void draw_stats()
 {
     std::wstring t = stats_text();
-    float h = px(16) * 5 + px(14), w = std::min((float)g.cw - px(16), px(640));
+    int lines = 1;
+    for (wchar_t ch : t)
+        lines += ch == L'\n';
+    float h = px(16) * lines + px(14), w = std::min((float)g.cw - px(16), px(640));
     D2D1_RECT_F rc = D2D1::RectF(px(8), g.ch - h - px(8), px(8) + w, g.ch - px(8));
     set_color(0, 0, 0, 0.62f);
     fill_round(rc, px(6));
@@ -652,18 +853,27 @@ void paint()
         return;
     }
     g.hits.clear();
-    g.rt->BeginDraw();
     D2D1_COLOR_F black = { 0.035f, 0.035f, 0.043f, 1 };
     if (streaming() && g.fw > 0)
         black = D2D1_COLOR_F{ 0, 0, 0, 1 };
-    g.rt->Clear(&black);
 
     std::wstring t, b;
     const wchar_t* act = nullptr;
     bool covered = state_card(&t, &b, &act);
     /* While disconnected, the last picture stays faintly visible. */
-    if (g.fw > 0)
-        draw_picture(covered ? 0.18f : 1.0f);
+    if (g.gfx != nullptr) {
+        /* The picture by Direct3D, the rest over it as always. */
+        const float behind[3] = { black.r, black.g, black.b };
+        g.gfx->begin(behind);
+        if (g.fw > 0)
+            draw_picture_gfx(covered ? 0.18f : 1.0f, behind);
+        g.rt->BeginDraw();
+    } else {
+        g.rt->BeginDraw();
+        g.rt->Clear(&black);
+        if (g.fw > 0)
+            draw_picture(covered ? 0.18f : 1.0f);
+    }
     if (covered)
         draw_card();
     if (g.cfg.show_stats && streaming())
@@ -673,8 +883,24 @@ void paint()
         draw_bar(g.overlay);
 
     HRESULT hr = g.rt->EndDraw(nullptr, nullptr);
-    if (hr == (HRESULT)D2DERR_RECREATE_TARGET || FAILED(hr))
+    bool ok = hr != (HRESULT)D2DERR_RECREATE_TARGET && SUCCEEDED(hr);
+    if (g.gfx != nullptr) {
+#ifdef PPJ_PRO_UNLOCKED
+        test_picture();
+#endif
+        if (ok && g.gfx->present()) {
+            g.gfx_lost = 0;
+        } else {
+            if (++g.gfx_lost >= 3)
+                gfx_failed("the graphics device was lost again and again");
+            else
+                drop_gfx();         /* the graphics driver restarted: once more */
+            InvalidateRect(g.hwnd, nullptr, FALSE);
+            return;
+        }
+    } else if (!ok) {
         discard_target();
+    }
     ValidateRect(g.hwnd, nullptr);
 }
 
@@ -943,13 +1169,48 @@ void show_about()
                 L"Ctrl+C  copy screenshot  M  mute\n"
                 L"1\x2013" L"4  window size         Mouse wheel  volume\n\n"
                 L"To share on Discord, share this window. The controls only appear while the mouse "
-                L"is over it.",
+                L"is over it.\n\n"
+                L"The \x201CUpscaled\x201D picture uses AMD FidelityFX Super Resolution 1 "
+                L"(\x00A9 2021 Advanced Micro Devices, Inc., MIT licence).",
                 L"About PSP-Projector", MB_OK | MB_ICONINFORMATION);
+}
+
+/*
+ * A Pro feature was asked for. Looks again (the entitlement may be minutes
+ * old) and says what to do when this PC has none.
+ */
+bool pro_allows(bool Pro::*feature, const wchar_t* what)
+{
+    Pro now = pro_check();
+    if (now != g.pro) {
+        g.pro = now;
+        apply_picture();
+    }
+    if (g.pro.*feature)
+        return true;
+    std::wstring text = std::wstring(what) +
+        L" is part of Raven Suite Pro, the thank-you for people who support the project.\n\n";
+    if (g.pro.expired)
+        text += L"This PC's Pro needs renewing: open Raven Suite once while the PC is online, then choose this again.";
+    else if (g.pro.found)
+        text += L"Raven Suite's Pro on this PC could not be confirmed. Open Raven Suite, look at its Pro page, "
+                L"then choose this again.";
+    else
+        text += L"Supporters switch it on in Raven Suite, the app that installs PSP-Projector: open its Pro page "
+                L"and enter the key. PSP-Projector then finds it by itself.\n\nMore at raven-suite.com";
+    MessageBoxW(g.hwnd, text.c_str(), L"Raven Suite Pro", MB_OK | MB_ICONINFORMATION);
+    return false;
 }
 
 void show_menu(POINT at)
 {
     const Settings& c = g.cfg;
+    /* Pro may have come or gone since the window opened. */
+    Pro pro = pro_check();
+    if (pro != g.pro) {
+        g.pro = pro;
+        apply_picture();
+    }
     auto item = [](HMENU m, UINT id, const wchar_t* label, bool checked, bool radio = true) {
         MENUITEMINFOW mi = {};
         mi.cbSize = sizeof(mi);
@@ -979,11 +1240,19 @@ void show_menu(POINT at)
     sub(menu, color, L"Picture quality");
 
     HMENU scale = CreatePopupMenu();
-    item(scale, ID_SCALE_SHARP, L"Sharp pixels", c.sharp);
-    item(scale, ID_SCALE_SMOOTH, L"Smooth", !c.sharp);
+    const Filter filter = picture_filter();
+    item(scale, ID_SCALE_SHARP, L"Sharp pixels", filter == Filter::Sharp);
+    item(scale, ID_SCALE_SMOOTH, L"Smooth", filter == Filter::Smooth);
+    item(scale, ID_SCALE_UPSCALED, g.pro.upscaling ? L"Upscaled  (finer edges; for 3D games)" : L"Upscaled  (Pro)",
+         filter == Filter::Upscaled);
+    item(scale, ID_SCALE_PIXELART, g.pro.upscaling ? L"Pixel art  (rounded pixels; for 2D games)" : L"Pixel art  (Pro)",
+         filter == Filter::PixelArt);
     AppendMenuW(scale, MF_SEPARATOR, 0, nullptr);
     item(scale, ID_SCALE_WHOLE, L"Whole-number sizes only", c.whole_number, false);
     sub(menu, scale, L"Scaling");
+    item(menu, ID_FRAMEGEN,
+         g.pro.frame_generation ? L"Frame generation  (60 pictures a second)" : L"Frame generation  (Pro)",
+         frame_gen_on(), false);
 
     HMENU prio = CreatePopupMenu();
     item(prio, ID_PRIO_AUTO, L"Automatic", c.stream.priority == 0);
@@ -1043,6 +1312,24 @@ void on_command(int id)
         break;
     case ID_SCALE_SHARP: case ID_SCALE_SMOOTH:
         c.sharp = (id == ID_SCALE_SHARP);
+        c.upscale = 0;
+        apply_picture();
+        break;
+    case ID_SCALE_UPSCALED: case ID_SCALE_PIXELART:
+        if (!pro_allows(&Pro::upscaling, id == ID_SCALE_UPSCALED ? L"The upscaled picture" : L"The pixel-art picture"))
+            return;
+        c.upscale = id == ID_SCALE_UPSCALED ? 1 : 2;
+        g.gfx_off = false;          /* asked for again: tried again */
+        apply_picture();
+        break;
+    case ID_FRAMEGEN:
+        if (!pro_allows(&Pro::frame_generation, L"Frame generation"))
+            return;
+        c.frame_gen = !c.frame_gen;
+        g.gfx_off = false;
+        apply_picture();
+        if (c.frame_gen)
+            show_toast(L"Frame generation on: pictures are made between the game's own");
         break;
     case ID_SCALE_WHOLE:
         c.whole_number = !c.whole_number;
@@ -1051,9 +1338,10 @@ void on_command(int id)
         c.stream.priority = id - ID_PRIO_AUTO;
         apply_stream();
         break;
-    case ID_DELAY_SHORT: c.audio_delay_ms = 20; g.mixer.set_target_ms(20); break;
-    case ID_DELAY_NORMAL: c.audio_delay_ms = 40; g.mixer.set_target_ms(40); break;
-    case ID_DELAY_SAFE: c.audio_delay_ms = 100; g.mixer.set_target_ms(100); break;
+    case ID_DELAY_SHORT: case ID_DELAY_NORMAL: case ID_DELAY_SAFE:
+        c.audio_delay_ms = id == ID_DELAY_SHORT ? 20 : id == ID_DELAY_NORMAL ? 40 : 100;
+        g.mixer.set_target_ms(c.audio_delay_ms + (frame_gen_on() ? kFrameGenSoundMs : 0));
+        break;
     case ID_SIZE_1: case ID_SIZE_2: case ID_SIZE_3: case ID_SIZE_4:
         set_window_scale(id - ID_SIZE_1 + 1);
         break;
@@ -1114,6 +1402,11 @@ void pull_status()
 {
     LinkState before = g.st.state;
     g.st = g.session->status();
+    if (before != g.st.state) {
+        /* Another stream: its first frame follows nothing. */
+        g.pacer.reset();
+        g.have_look = false;
+    }
     if (g.st.state == LinkState::StorageMode && (before != g.st.state || GetTickCount() - g.drives_checked > 2000))
         refresh_drives();
     /* Offer the driver once, after giving Windows a moment to find one
@@ -1159,6 +1452,18 @@ void on_timer()
     static DWORD last_poll = 0;
     if (now - last_poll > 500) {
         last_poll = now;
+        if (g.ticker.running()) {
+            uint64_t made = g.pacer.made();
+            if (g.made_at != 0 && made >= g.made_seen && now != g.made_at)
+                g.made_rate = (float)(made - g.made_seen) * 1000.0f / (float)(now - g.made_at);
+            g.made_seen = made;
+            g.made_at = now;
+            static int quiet = 0;
+            if (log_enabled() && ++quiet % 4 == 0)
+                log("framegen: %.0f pictures a second made in between, %llu left out, steps %d, %s",
+                    (double)g.made_rate, (unsigned long long)g.pacer.skipped(), g.pacer.steps(),
+                    g.ticker.with_screen() ? "with the screen" : "own clock");
+        }
         if (!streaming() || g.cfg.show_stats) {
             pull_status();
             dirty = true;
@@ -1197,9 +1502,13 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         g.cw = std::max(1, (int)LOWORD(lp));
         g.ch = std::max(1, (int)HIWORD(lp));
-        if (g.rt != nullptr) {
+        if (g.gfx != nullptr) {
+            discard_target();       /* the controls were drawn on the old size's picture */
+            if (!g.gfx->resize(g.cw, g.ch))
+                drop_gfx();
+        } else if (g.hwnd_rt != nullptr) {
             D2D1_SIZE_U sz = D2D1::SizeU((UINT32)g.cw, (UINT32)g.ch);
-            if (FAILED(g.rt->Resize(&sz)))
+            if (FAILED(g.hwnd_rt->Resize(&sz)))
                 discard_target();
         }
         redraw();
@@ -1224,9 +1533,20 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_APP_FRAME:
-        if (g.session->get_frame(&g.frame, &g.fw, &g.fh, &g.serial)) {
+        if (g.session->get_frame(&g.frame, &g.fw, &g.fh, &g.serial, &g.frame_psp_us)) {
             g.bmp_dirty = true;
-            redraw();
+            g.gfx_dirty = true;
+            if (g.gfx != nullptr && g.ticker.running() && streaming())
+                feed_gfx();         /* shown when the screen takes its next picture */
+            else
+                redraw();
+        }
+        return 0;
+    case WM_APP_TICK:
+        g.ticker.taken();
+        if (g.gfx != nullptr && streaming() && g.pacer.tick()) {
+            InvalidateRect(hwnd, nullptr, FALSE);
+            UpdateWindow(hwnd);     /* now: this picture has one refresh of the screen */
         }
         return 0;
     case WM_APP_STATUS:
@@ -1359,6 +1679,7 @@ LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
+        g.ticker.stop();
         KillTimer(hwnd, kTimer);
         PostQuitMessage(0);
         return 0;
@@ -1428,6 +1749,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         return (int)driver_setup_main();
     }
 
+    /* The Direct3D picture, tried without a window (render_test.h). */
+    if (wcsstr(GetCommandLineW(), L"--render-test") != nullptr) {
+        if (wcsstr(GetCommandLineW(), L"--log") != nullptr)
+            log_enable(L"render-test-log.txt");
+        return render_test_main(GetCommandLineW());
+    }
+
     /* One window is enough: a second start just brings the first forward. */
     HANDLE once = CreateMutexW(nullptr, TRUE, L"PSP-Projector.SingleInstance");
     if (once != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
@@ -1450,6 +1778,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     /* Test switches for how the plugin reads the picture (see README). */
     g.cfg.stream.cached_read = wcsstr(GetCommandLineW(), L"--uncached-read") == nullptr;
     g.cfg.stream.compare_reads = wcsstr(GetCommandLineW(), L"--compare-reads") != nullptr;
+    g.pro = pro_check();
     g.mixer.set_target_ms(g.cfg.audio_delay_ms);
 
     HRSRC res = FindResourceW(inst, MAKEINTRESOURCEW(IDR_PLUGIN), RT_RCDATA);
@@ -1483,6 +1812,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     g.session->start();
 
     SetTimer(g.hwnd, kTimer, 33, nullptr);
+    apply_picture();
     ShowWindow(g.hwnd, show);
     UpdateWindow(g.hwnd);
 
@@ -1496,7 +1826,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
     g.audio->stop();
     g.session.reset();
     g.audio.reset();
-    discard_target();
+    g.ticker.stop();
+    drop_gfx();
     release(g.tf_title);
     release(g.tf_body);
     release(g.tf_small);

@@ -18,5 +18,5 @@ gcc -std=c11 -O1 -g -Wall -Wextra -Werror $SAN \
 $RUN ./test_plugin
 
 g++ -std=c++17 -O1 -g -Wall -Wextra -Werror $SAN -I../protocol -I../pc/src \
-    -o test_pc test_pc.cpp ../pc/src/core/parser.cpp ../pc/src/core/pixels.cpp ../pc/src/core/mixer.cpp ../pc/src/core/util.cpp ../pc/src/core/smooth.cpp -lpthread
+    -o test_pc test_pc.cpp ../pc/src/core/parser.cpp ../pc/src/core/pixels.cpp ../pc/src/core/mixer.cpp ../pc/src/core/util.cpp ../pc/src/core/smooth.cpp ../pc/src/core/ed25519.cpp ../pc/src/core/entitlement.cpp ../pc/src/core/pacing.cpp -lpthread
 $RUN ./test_pc

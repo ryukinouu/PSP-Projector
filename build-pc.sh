@@ -7,6 +7,11 @@ VERSION="${VERSION:-dev}"
 case "$VERSION" in
   *[!0-9A-Za-z.+\ -]*) echo "build-pc.sh: unusable VERSION: $VERSION" >&2; exit 2 ;;
 esac
+# PRO_UNLOCKED=1 makes a build that has the Pro features without an entitlement, for
+# trying them; a released version (plain X.Y.Z) is never built that way.
+if [ -n "$PRO_UNLOCKED" ] && echo "$VERSION" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+  echo "build-pc.sh: PRO_UNLOCKED is for test builds, not for version $VERSION" >&2; exit 2
+fi
 NUM=$(echo "$VERSION" | sed -n 's/^\([0-9]\{1,5\}\)\.\([0-9]\{1,5\}\)\.\([0-9]\{1,5\}\).*/\1,\2,\3,0/p')
 rm -rf /tmp/b
 mkdir -p /tmp/b

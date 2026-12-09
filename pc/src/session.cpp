@@ -85,7 +85,7 @@ Status Session::status()
     return st_;
 }
 
-bool Session::get_frame(std::vector<uint32_t>* pixels, int* w, int* h, uint64_t* serial)
+bool Session::get_frame(std::vector<uint32_t>* pixels, int* w, int* h, uint64_t* serial, uint32_t* psp_us)
 {
     std::lock_guard<std::mutex> lock(m_);
     frame_posted_ = false;
@@ -95,6 +95,8 @@ bool Session::get_frame(std::vector<uint32_t>* pixels, int* w, int* h, uint64_t*
     *w = frame_w_;
     *h = frame_h_;
     *serial = frame_serial_;
+    if (psp_us != nullptr)
+        *psp_us = frame_psp_us_;
     return true;
 }
 
@@ -233,6 +235,7 @@ void Session::on_video(const ppj_video_hdr& hdr, const uint8_t* pixels)
         frame_w_ = assembler_.width();
         frame_h_ = assembler_.height();
         frame_serial_++;
+        frame_psp_us_ = hdr.time_us;
         st_.frame_w = frame_w_;
         st_.frame_h = frame_h_;
     }
