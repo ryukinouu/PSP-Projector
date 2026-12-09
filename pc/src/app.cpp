@@ -1191,7 +1191,8 @@ bool pro_allows(bool Pro::*feature, const wchar_t* what)
     std::wstring text = std::wstring(what) +
         L" is part of Raven Suite Pro, the thank-you for people who support the project.\n\n";
     if (g.pro.expired)
-        text += L"This PC's Pro needs renewing: open Raven Suite once while the PC is online, then choose this again.";
+        text += L"Raven Suite has not been able to check this PC's licence key for 30 days, so Pro is paused. "
+                L"Open Raven Suite once while the PC is online, then choose this again.";
     else if (g.pro.found)
         text += L"Raven Suite's Pro on this PC could not be confirmed. Open Raven Suite, look at its Pro page, "
                 L"then choose this again.";
