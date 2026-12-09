@@ -13,9 +13,12 @@
  * Threads:
  *   sender  (high priority, almost always asleep): USB events, commands from
  *           the PC, sending audio and video packets.
- *   capture (low priority): copies the frame buffer after a vblank. It runs
- *           below the game's threads by default, so a busy game costs the
- *           stream frames instead of the stream costing the game speed.
+ *   capture (low priority): copies the frame buffer after a vblank, when
+ *           the game has put up a new picture. It runs below the game's
+ *           threads by default, so a busy game costs the stream frames
+ *           instead of the stream costing the game speed. If the PC asks for
+ *           it to run ahead of them, it rests after each copy for twice as
+ *           long as the copy took.
  */
 #include <pspkernel.h>
 #include <pspsdk.h>
@@ -27,6 +30,7 @@
 #include "mem.h"
 #include "video.h"
 #include "audio.h"
+#include "threads.h"
 
 PSP_MODULE_INFO("PSPProjector", PSP_MODULE_KERNEL, 1, 0);
 
@@ -177,18 +181,32 @@ static int send_info(void)
 
 static int send_stats(void)
 {
-    ppj_stats st;
+    /* The statistics, and what plugin 1.1 added to them. */
+    struct {
+        ppj_stats st;
+        ppj_stats_more more;
+    } p;
+    threads_report tr;
 
-    memset(&st, 0, sizeof(st));
-    st.time_us = sceKernelGetSystemTimeLow();
-    st.frames = g.frames;
-    st.audio_records = audio_records();
-    st.audio_dropped = audio_dropped();
-    st.capture_us = video_capture_us();
-    st.send_us = g.send_us;
-    st.vcount = sceDisplayGetVcount();
-    st.video_torn = video_torn();
-    return send_small(PPJ_PKT_STATS, &st, PPJ_STATS_SIZE);
+    threads_measure(g_cap_thid, &tr);
+    memset(&p, 0, sizeof(p));
+    p.st.time_us = sceKernelGetSystemTimeLow();
+    p.st.frames = g.frames;
+    p.st.audio_records = audio_records();
+    p.st.audio_dropped = audio_dropped();
+    p.st.capture_us = video_capture_us();
+    p.st.send_us = g.send_us;
+    p.st.vcount = sceDisplayGetVcount();
+    p.st.video_torn = video_torn();
+    p.more.game_flips = video_flips();
+    p.more.video_same = video_same();
+    p.more.busy_prio[0] = tr.busy_prio[0];
+    p.more.busy_prio[1] = tr.busy_prio[1];
+    p.more.busy_share[0] = tr.busy_share[0];
+    p.more.busy_share[1] = tr.busy_share[1];
+    p.more.capture_share = tr.capture_share;
+    p.more.game_threads = tr.threads;
+    return send_small(PPJ_PKT_STATS, &p, PPJ_STATS_SIZE + PPJ_STATS_MORE_SIZE);
 }
 
 static int send_bye(u32 reason)
@@ -259,10 +277,11 @@ static void stream_start(const ppj_cmd *cmd)
     g.send_us = 0;
     g.gen = usb_generation();
     g.last_stats = sceKernelGetSystemTimeLow();
+    threads_reset();
 
     if (g.flags & PPJ_START_VIDEO)
         video_start((g.flags & PPJ_START_NATIVE32) != 0, g.fps_div, allow_user,
-                    (g.flags & PPJ_START_CACHEDFB) != 0);
+                    (g.flags & PPJ_START_CACHEDFB) != 0, g_cap_prio < CAPTURE_PRIO);
     if (g.flags & PPJ_START_AUDIO)
         audio_start(allow_user);
 
@@ -337,6 +356,7 @@ static int stream_tick(void)
             if (usb_send(ph, (int)(PPJ_PKT_HDR_SIZE + ph->length + ph->pad)) < 0)
                 return -1;
             g.seq++;
+            video_watch();
             /* Keep sound flowing while a frame is on the wire. */
             if (flush_audio(1) < 0)
                 return -1;
@@ -388,6 +408,7 @@ static int sender_thread(SceSize args, void *argp)
         handle_commands();
 
         if (g.streaming) {
+            video_watch();
             if (!usb_attached() || usb_generation() != g.gen || stream_tick() < 0)
                 stream_stop();
         } else if (g.free_pending) {

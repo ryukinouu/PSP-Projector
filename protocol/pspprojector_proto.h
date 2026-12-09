@@ -24,7 +24,8 @@
 #define PPJ_EP_OUT             0x02
 
 #define PPJ_PROTO_VERSION      1
-#define PPJ_PLUGIN_VERSION     0x0100      /* 1.0 */
+#define PPJ_PLUGIN_VERSION     0x0101      /* 1.1: statistics tell of the game's
+                                               own pictures (ppj_stats_more)   */
 
 #define PPJ_PKT_MAGIC          0x50535053u /* bytes "SPSP" */
 #define PPJ_CMD_MAGIC          0x43535053u /* bytes "SPSC" */
@@ -101,6 +102,31 @@ typedef struct {
 } ppj_stats;
 
 #define PPJ_STATS_SIZE         32
+
+/*
+ * Since plugin 1.1 the statistics packet goes on with these (it is then
+ * PPJ_STATS_SIZE + PPJ_STATS_MORE_SIZE bytes; a reader of the first 32 bytes
+ * is none the wiser).
+ */
+typedef struct {
+    uint32_t game_flips;        /* times the game put another picture on
+                                   the screen since START: its own frame
+                                   rate, which tells whether the stream
+                                   costs it speed                           */
+    uint32_t video_same;        /* vblanks at which nothing was grabbed
+                                   because the picture on the screen was
+                                   one already sent                         */
+    uint8_t  busy_prio[2];      /* priorities of the two threads of the game
+                                   that used the most processor time since
+                                   the last statistics (a smaller number
+                                   runs first)                              */
+    uint8_t  busy_share[2];     /* and how much of that time, in percent    */
+    uint8_t  capture_share;     /* the capture thread's part, in percent    */
+    uint8_t  game_threads;      /* threads of the game looked at            */
+    uint8_t  reserved[2];
+} ppj_stats_more;
+
+#define PPJ_STATS_MORE_SIZE    16
 
 /* Pixel formats. The 16-bit ones use the PSP layout: red in the low bits. */
 enum {
@@ -183,8 +209,9 @@ enum {
                                            game may need that memory later  */
 #define PPJ_START_CACHEDFB     0x10    /* read the frame buffer through the
                                            CPU cache (and flush it after)
-                                           instead of around the cache; for
-                                           comparing capture speed          */
+                                           instead of around the cache: whole
+                                           cache lines at a time instead of
+                                           single words                     */
 
 /* START arg0 */
 #define PPJ_START_ARG0(fps_div, prio)  (((uint32_t)(fps_div) & 0xFF) | \

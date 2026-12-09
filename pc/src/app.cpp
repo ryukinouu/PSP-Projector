@@ -442,6 +442,9 @@ std::wstring bar_text()
             s += L"   \x00B7   half size (PSP low on memory)";
         if (g.st.have_info && g.st.info.audio_state != PPJ_AUDIO_ON)
             s += L"   \x00B7   no sound";
+        /* An older plugin streams too, but copies more than it has to. */
+        if (g.st.have_info && g.st.info.plugin_version < PPJ_PLUGIN_VERSION)
+            s += L"   \x00B7   plugin update ready (put the PSP in USB mode)";
         return s;
     }
     case LinkState::StorageMode: return L"PSP in USB mode";
@@ -459,10 +462,19 @@ std::wstring stats_text()
     AudioMixer::Stats a = g.mixer.stats();
     std::wstring t;
     t += fmt(L"picture  %.1f fps   %.2f MB/s   %d\x00D7%d\n", s.fps, s.mbps, g.fw, g.fh);
-    if (s.have_stats)
-        t += fmt(L"psp      grab %.1f ms   send %.1f ms   skipped %u   priority %d\n",
+    if (s.have_stats) {
+        t += fmt(L"psp      grab %.1f ms   send %.1f ms   skipped %u   priority %d%ls\n",
                  s.stats.capture_us / 1000.0, s.stats.send_us / 1000.0,
-                 (unsigned)s.stats.video_torn, s.capture_priority);
+                 (unsigned)s.stats.video_torn, s.capture_priority,
+                 s.held_back ? L" (ahead of the game it slowed the game)" : L"");
+        if (s.game_fps >= 0)
+            t += fmt(L"game     %.0f pictures a second   nothing new to copy %u times\n",
+                     s.game_fps, (unsigned)s.video_same);
+        if (s.have_more)
+            t += fmt(L"threads  game's busiest: priority %d (%d%%), %d (%d%%)   copying %d%%\n",
+                     (int)s.more.busy_prio[0], (int)s.more.busy_share[0], (int)s.more.busy_prio[1],
+                     (int)s.more.busy_share[1], (int)s.more.capture_share);
+    }
     t += fmt(L"sound    margin %.0f ms   speed %+.2f%%   late %llu   jumps %llu   psp-dropped %u\n",
              a.slack_ms, (a.ratio - 1.0) * 100.0, (unsigned long long)a.late_frames,
              (unsigned long long)a.resyncs, s.have_stats ? (unsigned)s.stats.audio_dropped : 0u);
@@ -1435,7 +1447,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show)
         log_enable();
     const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
     g.cfg.load();
-    g.cfg.stream.cached_read = wcsstr(GetCommandLineW(), L"--cached-read") != nullptr;
+    /* Test switches for how the plugin reads the picture (see README). */
+    g.cfg.stream.cached_read = wcsstr(GetCommandLineW(), L"--uncached-read") == nullptr;
+    g.cfg.stream.compare_reads = wcsstr(GetCommandLineW(), L"--compare-reads") != nullptr;
     g.mixer.set_target_ms(g.cfg.audio_delay_ms);
 
     HRSRC res = FindResourceW(inst, MAKEINTRESOURCEW(IDR_PLUGIN), RT_RCDATA);

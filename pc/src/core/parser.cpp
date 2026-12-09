@@ -145,8 +145,12 @@ void StreamParser::deliver(const uint8_t* p, PacketSink& sink)
     }
     case PPJ_PKT_STATS: {
         ppj_stats st;
+        ppj_stats_more more;
+        const bool has_more = h.length >= PPJ_STATS_SIZE + PPJ_STATS_MORE_SIZE;
         std::memcpy(&st, payload, sizeof(st));
-        sink.on_stats(st);
+        if (has_more)
+            std::memcpy(&more, payload + PPJ_STATS_SIZE, sizeof(more));
+        sink.on_stats(st, has_more ? &more : nullptr);
         break;
     }
     case PPJ_PKT_BYE: {

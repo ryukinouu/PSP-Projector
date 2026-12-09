@@ -1,6 +1,6 @@
 /*
  * Host-side tests for the PC app's core logic: the stream parser, the frame
- * assembler / pixel conversion and the audio mixer.
+ * assembler / pixel conversion, the audio mixer and automatic smoothness.
  *
  * Built with -fsanitize=address,undefined so memory errors fail the run.
  */
@@ -15,6 +15,7 @@
 #include "core/mixer.h"
 #include "core/parser.h"
 #include "core/pixels.h"
+#include "core/smooth.h"
 #include "core/util.h"
 
 using namespace ppj;
@@ -97,7 +98,8 @@ static void append_audio_rec(std::vector<uint8_t>& p, int ch, int flags, int sam
 }
 
 struct CountSink : PacketSink {
-    int info = 0, video = 0, audio = 0, stats = 0, bye = 0;
+    int info = 0, video = 0, audio = 0, stats = 0, stats_more = 0, bye = 0;
+    uint32_t game_flips = 0;
     uint64_t video_bytes = 0, audio_frames = 0;
     uint32_t last_frame = 0;
     bool content_ok = true;
@@ -123,7 +125,14 @@ struct CountSink : PacketSink {
         for (size_t i = 0; i < n; i++)
             if (s[i] != (uint8_t)r.call) { content_ok = false; break; }
     }
-    void on_stats(const ppj_stats&) override { stats++; }
+    void on_stats(const ppj_stats&, const ppj_stats_more* more) override
+    {
+        stats++;
+        if (more != nullptr) {
+            stats_more++;
+            game_flips = more->game_flips;
+        }
+    }
     void on_bye(uint32_t) override { bye++; }
 };
 
@@ -156,9 +165,20 @@ static std::vector<uint8_t> make_stream(int frames, int* n_video, int* n_audio)
                 put_packet(s, PPJ_PKT_AUDIO, seq++, a);
             }
         }
+        /* Statistics as plugin 1.0 sends them, and as 1.1 does: with what
+           the game itself shows. */
         ppj_stats st;
         std::memset(&st, 0, sizeof(st));
-        put_packet(s, PPJ_PKT_STATS, seq++, bytes_of(st));
+        std::vector<uint8_t> stats = bytes_of(st);
+        if (f % 2 == 0) {
+            ppj_stats_more more;
+            std::memset(&more, 0, sizeof(more));
+            more.game_flips = (uint32_t)f * 30;
+            more.video_same = (uint32_t)f;
+            std::vector<uint8_t> m = bytes_of(more);
+            stats.insert(stats.end(), m.begin(), m.end());
+        }
+        put_packet(s, PPJ_PKT_STATS, seq++, stats);
     }
     ppj_bye bye;
     bye.reason = PPJ_BYE_STOPPED;
@@ -177,6 +197,7 @@ static void test_parser()
         CountSink k;
         p.feed(s.data(), s.size(), k);
         CHECK(k.info == 1 && k.video == nv && k.audio == na && k.stats == 5 && k.bye == 1);
+        CHECK(k.stats_more == 2 && k.game_flips == 120);
         CHECK(k.content_ok);
         CHECK(p.skipped_bytes() == 0 && p.lost_packets() == 0);
     }
@@ -975,9 +996,119 @@ static void test_mixer_fuzz()
     }
 }
 
+/* ---- automatic smoothness -------------------------------------------------- */
+
+/* `seconds` samples of a stream of `fps` frames a second at 30 asked, while the
+   game shows `game` pictures a second (< 0: the plugin does not tell). Returns
+   how often the level changed. */
+static int smooth_feed(AutoSmooth& a, double fps, double game, int seconds, bool usb_keeps_up = true)
+{
+    int changes = 0;
+    for (int i = 0; i < seconds; i++) {
+        AutoSmooth::Sample s;
+        s.seconds = 1.0;
+        s.frames = (uint32_t)fps;
+        s.game_known = game >= 0;
+        s.game_pictures = game >= 0 ? (uint32_t)game : 0;
+        s.asked_fps = 30;
+        s.usb_keeps_up = usb_keeps_up;
+        if (a.on_sample(s))
+            changes++;
+    }
+    return changes;
+}
+
+static void test_smooth()
+{
+    /* A stream that gets its frames is left alone. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 30, 30, 60) == 0 && a.level() == 0 && !a.held_back());
+        CHECK(a.game_fps() == 30);
+        CHECK(smooth_feed(a, 22, 30, 60) == 0 && a.level() == 0);
+    }
+    /* A game that shows 20 pictures a second gives a stream of 20: not starved. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 20, 20, 60) == 0 && a.level() == 0);
+        CHECK(smooth_feed(a, 15, 20, 60) == 0 && a.level() == 0);
+        CHECK(smooth_feed(a, 13, 20, 4) == 1 && a.level() == 1);
+    }
+    /* Starved, and moving ahead costs the game nothing: one level at a time, to the top. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 8, 30, 3) == 0 && a.level() == 0);
+        CHECK(smooth_feed(a, 8, 30, 1) == 1 && a.level() == 1);
+        /* while the move is judged, nothing else happens */
+        CHECK(smooth_feed(a, 8, 30, 4) == 0 && a.level() == 1 && !a.held_back());
+        CHECK(smooth_feed(a, 8, 30, 3) == 0 && a.level() == 1);
+        CHECK(smooth_feed(a, 8, 30, 1) == 1 && a.level() == 2);
+        CHECK(smooth_feed(a, 8, 30, 60) == 0 && a.level() == 2 && !a.held_back());
+    }
+    /* Starved, and the game falls from 30 pictures a second to 20 when the stream
+       runs ahead of it: back at once, and for good. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 8, 30, 4) == 1 && a.level() == 1);
+        CHECK(smooth_feed(a, 20, 20, 3) == 0 && a.level() == 1);
+        CHECK(smooth_feed(a, 20, 20, 1) == 1 && a.level() == 0 && a.held_back());
+        CHECK(smooth_feed(a, 8, 30, 120) == 0 && a.level() == 0 && a.held_back());
+        /* a new connection, or other options: it may be tried again */
+        a.reset();
+        CHECK(!a.held_back() && a.level() == 0 && a.game_fps() < 0);
+        CHECK(smooth_feed(a, 8, 30, 4) == 1 && a.level() == 1);
+    }
+    /* The second move is the one that costs the game speed: the first is kept. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 8, 30, 4) == 1 && a.level() == 1);
+        CHECK(smooth_feed(a, 12, 30, 4) == 0 && a.level() == 1);
+        CHECK(smooth_feed(a, 12, 30, 4) == 1 && a.level() == 2);
+        CHECK(smooth_feed(a, 24, 24, 4) == 1 && a.level() == 1 && a.held_back());
+        CHECK(smooth_feed(a, 12, 30, 60) == 0 && a.level() == 1);
+    }
+    /* A little slower is within what a game varies by itself. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 8, 30, 4) == 1);
+        CHECK(smooth_feed(a, 28, 28, 4) == 0 && a.level() == 1 && !a.held_back());
+    }
+    /* A still picture says nothing about the game's speed: the move is made and kept. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 8, 0, 4) == 1 && a.level() == 1);
+        CHECK(smooth_feed(a, 30, 0, 4) == 0 && a.level() == 1 && !a.held_back());
+    }
+    /* An older plugin does not tell what the game shows: nothing is risked. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 8, -1, 120) == 0 && a.level() == 0);
+        CHECK(a.game_fps() < 0);
+    }
+    /* A slow USB link is not the game's doing. */
+    {
+        AutoSmooth a;
+        CHECK(smooth_feed(a, 8, 30, 120, false) == 0 && a.level() == 0);
+    }
+    /* Samples that are no second at all are passed over. */
+    {
+        AutoSmooth a;
+        AutoSmooth::Sample s;
+        s.game_known = true;
+        s.seconds = 0.05;
+        for (int i = 0; i < 20; i++)
+            CHECK(!a.on_sample(s));
+        s.seconds = 30;
+        for (int i = 0; i < 20; i++)
+            CHECK(!a.on_sample(s));
+        CHECK(a.level() == 0);
+    }
+}
+
 int main()
 {
     test_parser();
+    test_smooth();
     test_pixels();
     test_assembler();
     test_png();

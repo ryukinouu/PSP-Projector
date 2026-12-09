@@ -98,9 +98,11 @@ Settings worth knowing:
 - **Picture quality** – *Standard* sends 16-bit colour; *Full colour* sends the game's 32-bit
   picture unchanged, at twice the data.
 - **Smoothness** – how much the plugin may compete with the game for processor time.
-  *Automatic* starts with the game always going first and only raises the plugin's share if the
-  stream is clearly starved. If a game's sound stutters in heavy scenes such as cutscenes, choose
-  *Game first*: the game keeps all the processor time it wants, and the picture skips frames there.
+  *Automatic* starts with the game always going first. If the stream is clearly starved it lets
+  the plugin run ahead of the game, watches the game's own frame rate, and goes back for good if
+  the game shows fewer pictures for it: a game that needs the whole processor keeps it, and the
+  stream skips frames there. If a game's sound stutters in heavy scenes such as cutscenes, choose
+  *Game first*: the plugin then never runs ahead of the game.
 - **Sound delay** – a longer delay tolerates more hiccups before the sound crackles.
 - **Advanced → Let the plugin use game memory** – only for PSPs with little spare memory
   (PSP-1000) when the app reports that there is no memory for video. Off by default.
@@ -110,7 +112,13 @@ Command-line options:
 - `PSP-Projector.exe --demo` runs the app with a built-in test picture and tone instead of a PSP,
   which is handy for setting up a Discord share.
 - `PSP-Projector.exe --log` writes a log to `%APPDATA%\PSP-Projector\log.txt`, useful when
-  reporting a problem. The driver setup then writes `driver-setup-log.txt` next to it.
+  reporting a problem. The driver setup then writes `driver-setup-log.txt` next to it. Once a
+  second the log has a line of the plugin's statistics: how long a copy of the picture took, the
+  pictures the game itself showed, and which of the game's threads were busiest.
+- `PSP-Projector.exe --uncached-read` has the plugin read the PSP's screen around the processor's
+  cache, as versions before 0.3.2 did. It is slower, and there in case a game's picture ever
+  comes out wrong. `--compare-reads` switches between the two ways every 15 seconds, so a log
+  shows what each costs in a game.
 
 ## How the plugin stays out of the game's way
 
@@ -122,10 +130,24 @@ Command-line options:
   audio output system calls through the custom firmware's own interface; each hook calls the
   original function first and then copies the samples.
 - Every wait has a time limit, so a pulled cable or a stalled PC cannot hold it up.
-- The screen is read around the processor's cache, so capturing cannot leave stale video
-  memory in the cache for the game to find.
-- A frame copied while the game swapped buffers is dropped and captured again at once. Only
-  if that keeps happening is one sent anyway, so the picture never freezes.
+- The screen is read through the processor's cache, which makes a copy cost about a third of
+  the processor time it costs around the cache (measured on a PSP-3000: 7 ms instead of 17 ms
+  for a picture). The part of the cache a copy used is written back and cleared before and
+  after it, so no stale video memory stays there for the game to find.
+- A frame is dropped and captured again if the game put up another picture while it was being
+  copied (the game may then have been drawing into it). Only if that keeps happening is one
+  sent anyway, so the picture never freezes. A copy that merely took long is kept.
+- A picture is copied once: the plugin watches which buffer the game has on the screen, and
+  copies only after the game has put up a new one. A game that shows 20 pictures a second costs
+  20 copies, not 30, and a copy starts right after a picture appears, when the next is furthest
+  away.
+- Copying runs behind the game's own work by default. Where the stream asks for it to run ahead
+  (*Smoothness*), the plugin rests after every copy for twice as long as the copy took, so the
+  stream never takes more than a third of the processor from the game.
+- The plugin counts the pictures the game puts up, and the app reads that as the game's own
+  frame rate (the statistics overlay shows it). *Automatic* smoothness uses it: if letting the
+  copying run ahead makes the game show fewer pictures, that is undone within a few seconds and
+  not tried again while the PSP stays connected.
 
 PSP-Connect (online ad hoc play over the same cable) shares the USB port with the plugin: the
 PSP then shows up on the PC as one device with a part for each app, and both run at once. When

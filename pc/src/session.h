@@ -17,6 +17,7 @@
 
 #include "core/mixer.h"
 #include "core/parser.h"
+#include "core/smooth.h"
 #include "core/pixels.h"
 #include "usb_link.h"
 
@@ -39,7 +40,11 @@ struct StreamOptions {
     int priority = 0;           /* 0 auto, 1 game first, 2 balanced,
                                    3 stream first                           */
     bool use_game_memory = false;
-    bool cached_read = false;   /* test switch ("--cached-read"), not saved */
+    /* Not saved; see the command-line switches in app.cpp. */
+    bool cached_read = true;    /* read the picture through the PSP's cache:
+                                   whole lines of it at a time              */
+    bool compare_reads = false; /* switch that on and off every few seconds,
+                                   to compare the two in the log            */
 };
 
 struct Status {
@@ -54,6 +59,14 @@ struct Status {
     double mbps = 0;            /* megabytes received per second            */
     int frame_w = 0, frame_h = 0;
     int capture_priority = 0;   /* PSP thread priority in use               */
+    double game_fps = -1;       /* pictures a second the game itself shows;
+                                   < 0 if the plugin does not tell          */
+    uint32_t video_same = 0;    /* times the plugin had nothing new to copy */
+    bool have_more = false;     /* the plugin tells of the game (1.1)       */
+    ppj_stats_more more = {};
+    bool held_back = false;     /* automatic smoothness found that running
+                                   ahead of the game slows it               */
+    bool cached_read = false;   /* how the plugin reads the picture now     */
     uint64_t lost_packets = 0;
     uint64_t bad_bytes = 0;
     uint64_t broken_frames = 0;
@@ -86,7 +99,7 @@ private:
     void on_info(const ppj_info& info) override;
     void on_video(const ppj_video_hdr& hdr, const uint8_t* pixels) override;
     void on_audio(const ppj_audio_rec& rec, const uint8_t* samples) override;
-    void on_stats(const ppj_stats& stats) override;
+    void on_stats(const ppj_stats& stats, const ppj_stats_more* more) override;
     void on_bye(uint32_t reason) override;
 
     HWND notify_;
@@ -117,10 +130,12 @@ private:
     bool restart_ = false;
     int failed_sends_ = 0;      /* commands in a row that did not go out */
     bool got_bye_ = false;
-    int auto_level_ = 0;
-    int starved_ = 0;
+    AutoSmooth smooth_;
     bool have_prev_stats_ = false;
     ppj_stats prev_stats_ = {};
+    bool have_prev_more_ = false;
+    ppj_stats_more prev_more_ = {};
+    DWORD compared_at_ = 0;     /* when compare_reads last switched         */
     DWORD last_packet_ = 0;
     DWORD next_command_ = 0;
     DWORD rate_since_ = 0;

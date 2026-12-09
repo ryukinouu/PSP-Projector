@@ -1,5 +1,5 @@
 TARGET = psp-projector
-OBJS = main.o usb.o video.o audio.o mem.o ring.o audiopack.o convert.o exports.o
+OBJS = main.o usb.o video.o audio.o mem.o ring.o audiopack.o convert.o threads.o exports.o
 
 CFLAGS = -O2 -G0 -Wall -Wextra -Werror -fno-pic -fno-strict-aliasing -mno-check-zero-division
 

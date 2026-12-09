@@ -236,7 +236,19 @@ private:
             st.capture_us = 2100;
             st.send_us = 18000;
             st.vcount = (uint32_t)(now * 60.0);
-            put(PPJ_PKT_STATS, &st, sizeof(st));
+            /* (a game that shows as many pictures as the stream has frames) */
+            ppj_stats_more more;
+            std::memset(&more, 0, sizeof(more));
+            more.busy_prio[0] = 32;
+            more.busy_share[0] = 55;
+            more.capture_share = 12;
+            more.game_threads = 1;
+            more.game_flips = frames_;
+            more.video_same = st.vcount > frames_ ? st.vcount - frames_ : 0;
+            uint8_t both[PPJ_STATS_SIZE + PPJ_STATS_MORE_SIZE];
+            std::memcpy(both, &st, PPJ_STATS_SIZE);
+            std::memcpy(both + PPJ_STATS_SIZE, &more, PPJ_STATS_MORE_SIZE);
+            put(PPJ_PKT_STATS, both, sizeof(both));
             next_stats_ += 1.0;
         }
     }

@@ -21,7 +21,8 @@ struct PacketSink {
     virtual void on_video(const ppj_video_hdr& hdr, const uint8_t* pixels) = 0;
     /* `samples` holds rec.samples frames of signed 16-bit audio. */
     virtual void on_audio(const ppj_audio_rec& rec, const uint8_t* samples) = 0;
-    virtual void on_stats(const ppj_stats& stats) = 0;
+    /* `more` is null if the plugin is older than 1.1. */
+    virtual void on_stats(const ppj_stats& stats, const ppj_stats_more* more) = 0;
     virtual void on_bye(uint32_t reason) = 0;
 };
 

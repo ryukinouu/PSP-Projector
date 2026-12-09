@@ -20,6 +20,7 @@ const int kPrioGameFirst = 40;
 const int kPrioBalanced = 30;
 const int kPrioStreamFirst = 18;
 const int kAutoLevels[] = { kPrioGameFirst, kPrioBalanced, kPrioStreamFirst };
+const DWORD kCompareMs = 15000;     /* --compare-reads: each way this long  */
 
 const char* state_name(LinkState s)
 {
@@ -127,7 +128,7 @@ int Session::current_priority() const
     case 1: return kPrioGameFirst;
     case 2: return kPrioBalanced;
     case 3: return kPrioStreamFirst;
-    default: return kAutoLevels[auto_level_];
+    default: return kAutoLevels[smooth_.level()];
     }
 }
 
@@ -185,7 +186,11 @@ void Session::on_info(const ppj_info& info)
         st_.info = info;
         st_.have_info = true;
         st_.capture_priority = current_priority();
+        st_.cached_read = (info.stream_flags & PPJ_START_CACHEDFB) != 0;
     }
+    /* The plugin's counters start again with each START. */
+    have_prev_stats_ = false;
+    have_prev_more_ = false;
     if (info.proto_version != PPJ_PROTO_VERSION) {
         streaming_ = false;
         set_state(LinkState::BadVersion);
@@ -207,7 +212,7 @@ void Session::on_info(const ppj_info& info)
         mixer_->reset();
         assembler_.reset();
         have_prev_stats_ = false;
-        starved_ = 0;
+        have_prev_more_ = false;
         rate_since_ = GetTickCount();
         rate_frames_ = 0;
         rate_bytes_ = 0;
@@ -242,44 +247,65 @@ void Session::on_audio(const ppj_audio_rec& rec, const uint8_t* samples)
         mixer_->push(rec, samples);
 }
 
-void Session::on_stats(const ppj_stats& stats)
+void Session::on_stats(const ppj_stats& stats, const ppj_stats_more* more)
 {
-    log("STATS t=%u frames=%u audio=%u audio_dropped=%u capture=%uus send=%uus vcount=%u torn=%u | "
+    log("STATS t=%u frames=%u audio=%u audio_dropped=%u capture=%uus send=%uus vcount=%u torn=%u "
+        "flips=%d same=%d cached=%d prio=%d busy=%d@%d%%,%d@%d%% cap=%d%% threads=%d | "
         "pc: lost=%llu bad=%llu broken=%llu",
         (unsigned)stats.time_us, (unsigned)stats.frames, (unsigned)stats.audio_records,
         (unsigned)stats.audio_dropped, (unsigned)stats.capture_us, (unsigned)stats.send_us,
-        (unsigned)stats.vcount, (unsigned)stats.video_torn, (unsigned long long)parser_.lost_packets(),
+        (unsigned)stats.vcount, (unsigned)stats.video_torn, more ? (int)more->game_flips : -1,
+        more ? (int)more->video_same : -1, cur_.cached_read ? 1 : 0, current_priority(),
+        more ? more->busy_prio[0] : -1, more ? more->busy_share[0] : -1,
+        more ? more->busy_prio[1] : -1, more ? more->busy_share[1] : -1,
+        more ? more->capture_share : -1, more ? more->game_threads : -1,
+        (unsigned long long)parser_.lost_packets(),
         (unsigned long long)parser_.skipped_bytes(), (unsigned long long)assembler_.incomplete_frames());
     if (!streaming_)
         return;
 
-    /* Automatic smoothness: if the PSP delivers clearly fewer frames than
-       asked although USB is keeping up, the game is not leaving the capture
-       thread enough time; give that thread more weight, one step at a time. */
-    if (have_prev_stats_ && cur_.priority == 0) {
-        double dt = (int32_t)(stats.time_us - prev_stats_.time_us) / 1e6;
-        double target = 60.0 / (cur_.fps_div < 1 ? 1 : cur_.fps_div);
-        if (dt > 0.2 && dt < 5.0) {
-            double fps = (double)(uint32_t)(stats.frames - prev_stats_.frames) / dt;
-            bool usb_keeps_up = (double)stats.send_us < 0.6 * 1e6 / target;
-            if (fps < 0.7 * target && usb_keeps_up)
-                starved_++;
-            else
-                starved_ = 0;
-            if (starved_ >= 4 && auto_level_ < 2) {
-                log("auto smoothness: %.1f fps of %.0f, raising capture priority", fps, target);
-                auto_level_++;
-                starved_ = 0;
+    double game_fps = -1;
+    if (have_prev_stats_) {
+        AutoSmooth::Sample s;
+        s.seconds = (int32_t)(stats.time_us - prev_stats_.time_us) / 1e6;
+        s.frames = stats.frames - prev_stats_.frames;
+        s.asked_fps = 60.0 / (cur_.fps_div < 1 ? 1 : cur_.fps_div);
+        s.usb_keeps_up = (double)stats.send_us < 0.6 * 1e6 / s.asked_fps;
+        if (more != nullptr && have_prev_more_) {
+            s.game_known = true;
+            s.game_pictures = more->game_flips - prev_more_.game_flips;
+            if (s.seconds > 0.2 && s.seconds < 5.0)
+                game_fps = s.game_pictures / s.seconds;
+        }
+        /* Automatic smoothness (see core/smooth.h). */
+        if (cur_.priority == 0) {
+            const int before = smooth_.level();
+            if (smooth_.on_sample(s)) {
+                if (smooth_.level() > before)
+                    log("auto smoothness: %.1f fps of %.0f asked, the game shows %.1f: capture runs ahead of "
+                        "the game (level %d)", s.frames / s.seconds, s.asked_fps, game_fps, smooth_.level());
+                else
+                    log("auto smoothness: the game fell to %.1f pictures a second: capture goes back behind "
+                        "it (level %d) and stays there", game_fps, smooth_.level());
                 restart_ = true;
             }
         }
     }
     prev_stats_ = stats;
     have_prev_stats_ = true;
+    have_prev_more_ = more != nullptr;
+    if (more != nullptr)
+        prev_more_ = *more;
 
     std::lock_guard<std::mutex> lock(m_);
     st_.stats = stats;
     st_.have_stats = true;
+    st_.game_fps = game_fps;
+    st_.video_same = more != nullptr ? more->video_same : 0;
+    st_.have_more = more != nullptr;
+    if (more != nullptr)
+        st_.more = *more;
+    st_.held_back = cur_.priority == 0 && smooth_.held_back();
 }
 
 void Session::on_bye(uint32_t reason)
@@ -300,7 +326,7 @@ void Session::thread_main()
             std::lock_guard<std::mutex> lock(m_);
             if (sent_gen_ != opts_gen_) {
                 if (cur_.priority != opts_.priority)
-                    auto_level_ = 0;
+                    smooth_.reset();
                 cur_ = opts_;
                 sent_gen_ = opts_gen_;
                 restart_ = true;
@@ -332,7 +358,8 @@ void Session::thread_main()
             mixer_->reset();
             streaming_ = false;
             restart_ = false;
-            auto_level_ = 0;
+            smooth_.reset();
+            compared_at_ = GetTickCount();
             failed_sends_ = 0;
             next_command_ = GetTickCount();
             last_packet_ = GetTickCount();
@@ -360,6 +387,14 @@ void Session::thread_main()
         {
             std::lock_guard<std::mutex> lock(m_);
             state = st_.state;
+        }
+        /* --compare-reads: the picture read through the cache and around it
+           by turns, for the log to show what each costs. */
+        if (cur_.compare_reads && streaming_ && now - compared_at_ >= kCompareMs) {
+            compared_at_ = now;
+            cur_.cached_read = !cur_.cached_read;
+            log("compare reads: now %s the cache", cur_.cached_read ? "through" : "around");
+            restart_ = true;
         }
         if (restart_ && state != LinkState::BadVersion) {
             restart_ = false;

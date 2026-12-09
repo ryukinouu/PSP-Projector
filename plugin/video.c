@@ -6,6 +6,7 @@
 #include "../protocol/pspprojector_proto.h"
 #include "convert.h"
 #include "mem.h"
+#include "pace.h"
 #include "video.h"
 
 #define SCREEN_W            480
@@ -49,6 +50,17 @@ static struct {
     u32 torn_run;               /* grabs thrown away in a row               */
     /* Memory the frame buffer may legally live in (physical addresses). */
     u32 user_start, user_end;
+    /*
+     * Which buffer is on the screen and when that changed (see pace.h).
+     * Written by the capture and the sender thread, with interrupts off.
+     */
+    pace_t pace;
+    u32 grab_flips;             /* flip counter at the frame last sent      */
+    int grabbed;                /* a frame has been sent since START        */
+    u32 same;                   /* vblanks passed over: nothing new to copy */
+    int capped;                 /* rest after each grab (see pace.h)        */
+    int resting;
+    u32 rest_until;
 } g;
 
 /* Possibly torn grabs discarded in a row before one is sent anyway. */
@@ -60,21 +72,54 @@ typedef struct {
     int fmt;                    /* PSP_DISPLAY_PIXEL_FORMAT_*               */
 } fb_t;
 
+/* The buffer the display is showing. Returns 0 if there is none. */
+static int displayed(void **top, int *pitch, int *fmt)
+{
+    int sync = 0;
+
+    *top = NULL;
+    /* Level 0 is set by the system (HOME screen, dialogs); 2 by the game. */
+    if (sceDisplayGetFrameBufferInternal(0, top, pitch, fmt, &sync) < 0)
+        *top = NULL;
+    if (*top == NULL) {
+        if (sceDisplayGetFrameBufferInternal(2, top, pitch, fmt, &sync) < 0)
+            return 0;
+    }
+    return *top != NULL;
+}
+
+/*
+ * Note which buffer is on the screen. Returns the flips counted so far, and
+ * in `same` whether the picture is the one of the frame last sent.
+ */
+static u32 note_display(u32 phys, u32 vcount, int *same)
+{
+    int intr = pspSdkDisableInterrupts();
+    u32 flips = pace_note(&g.pace, phys, vcount);
+
+    if (same != NULL)
+        *same = g.grabbed && pace_same(&g.pace, g.grab_flips, vcount);
+    pspSdkEnableInterrupts(intr);
+    return flips;
+}
+
+void video_watch(void)
+{
+    void *top;
+    int pitch = 0, fmt = 0;
+
+    if (g.on && displayed(&top, &pitch, &fmt))
+        note_display((u32)top & 0x1FFFFFFF, sceDisplayGetVcount(), NULL);
+}
+
 /* Layout of the frame the display is showing. Returns 0 if unusable. */
 static int query_fb(fb_t *fb)
 {
     void *top = NULL;
-    int pitch = 0, fmt = 0, sync = 0;
+    int pitch = 0, fmt = 0;
     u32 phys, bytes, end;
 
-    /* Level 0 is set by the system (HOME screen, dialogs); 2 by the game. */
-    if (sceDisplayGetFrameBufferInternal(0, &top, &pitch, &fmt, &sync) < 0)
-        top = NULL;
-    if (top == NULL) {
-        if (sceDisplayGetFrameBufferInternal(2, &top, &pitch, &fmt, &sync) < 0)
-            return 0;
-    }
-    if (top == NULL)
+    if (!displayed(&top, &pitch, &fmt))
         return 0;
     if (fmt < PSP_DISPLAY_PIXEL_FORMAT_565 || fmt > PSP_DISPLAY_PIXEL_FORMAT_8888)
         return 0;
@@ -229,8 +274,8 @@ int video_capture_tick(void)
 {
     fb_t fb, fb2;
     slot_t *s = NULL;
-    u32 vcount, t0;
-    int i;
+    u32 vcount, t0, t1, flips, flips2;
+    int i, same;
 
     if (!g.on)
         return 0;
@@ -248,34 +293,60 @@ int video_capture_tick(void)
     if (!query_fb(&fb))
         return 0;
 
+    /*
+     * The game has put up no new picture since the last frame: there is
+     * nothing to copy. So a game that shows fewer pictures than the stream
+     * asks for is not copied more often than it draws, and a copy begins
+     * right after a picture was put up, when the next one is furthest away.
+     */
+    flips = note_display(fb.phys, vcount, &same);
+    if (same) {
+        g.same++;
+        return 0;
+    }
+
     t0 = sceKernelGetSystemTimeLow();
+    if (g.resting) {
+        if (pace_resting(t0, g.rest_until))
+            return 0;
+        g.resting = 0;
+    }
     if (!grab(s, &fb, g.frame + 1, vcount))
         return 0;
+    t1 = sceKernelGetSystemTimeLow();
+    if (g.capped) {
+        g.rest_until = pace_rest_until(t0, t1);
+        g.resting = 1;
+    }
 
     /*
-     * This thread may have been preempted while copying. If the game showed
-     * another buffer meanwhile, it may also have started drawing into the
-     * one just copied, so throw the copy away rather than send a torn frame.
-     * A changed layout always means a useless copy. A flip or a slow copy
-     * only possibly means a torn one: when every copy is like that (seen on
-     * hardware while the HOME menu is open; a game that flips every vblank
-     * while a copy takes longer than one) the picture would freeze, so after
+     * This thread may have been preempted while copying. If the game put up
+     * another picture meanwhile, it may also have started drawing into the
+     * buffer just copied, so the copy is thrown away rather than sent as a
+     * torn frame. The flip counter tells: the sender thread watches the
+     * screen too, so a second flip back to the same buffer is not missed,
+     * and a copy that merely took long is kept. A changed layout always
+     * means a useless copy. When every copy is like that (seen on hardware
+     * while the HOME menu is open; a game that flips every vblank while a
+     * copy takes longer than one) the picture would freeze, so after
      * TORN_RUN_MAX discards in a row the next such copy is sent.
      */
     if (!query_fb(&fb2) || fb2.fmt != fb.fmt || fb2.pitch != fb.pitch) {
         g.torn++;
         return -1;
     }
-    if ((fb2.phys != fb.phys || sceDisplayGetVcount() - vcount > 1) &&
-        g.torn_run < TORN_RUN_MAX) {
+    flips2 = note_display(fb2.phys, sceDisplayGetVcount(), NULL);
+    if (flips2 != flips && g.torn_run < TORN_RUN_MAX) {
         g.torn++;
         g.torn_run++;
         return -1;
     }
     g.torn_run = 0;
 
-    g.capture_us = sceKernelGetSystemTimeLow() - t0;
+    g.capture_us = t1 - t0;
     g.last_vcount = vcount;
+    g.grab_flips = flips2;
+    g.grabbed = 1;
     g.frame++;
     s->frame = g.frame;
     s->state = SLOT_READY;
@@ -321,7 +392,8 @@ static int try_alloc(u32 slot_cap, int nslots, int partition, u32 reserve)
     return 1;
 }
 
-int video_start(int native32, unsigned int fps_div, int allow_user, int cached_read)
+int video_start(int native32, unsigned int fps_div, int allow_user, int cached_read,
+                int capped)
 {
     unsigned int start, size;
     int i;
@@ -372,6 +444,13 @@ int video_start(int native32, unsigned int fps_div, int allow_user, int cached_r
     g.capture_us = 0;
     g.torn = 0;
     g.torn_run = 0;
+    pace_reset(&g.pace);
+    g.grab_flips = 0;
+    g.grabbed = 0;
+    g.same = 0;
+    g.capped = capped;
+    g.resting = 0;
+    g.rest_until = 0;
     g.last_vcount = sceDisplayGetVcount() - g.fps_div;
     g.on = 1;
     return g.state;
@@ -411,4 +490,14 @@ unsigned int video_capture_us(void)
 unsigned int video_torn(void)
 {
     return g.torn;
+}
+
+unsigned int video_flips(void)
+{
+    return g.pace.flips;
+}
+
+unsigned int video_same(void)
+{
+    return g.same;
 }

@@ -1,6 +1,7 @@
 /*
  * Host-side tests for the plugin code that has no PSP dependencies:
- * the audio ring, the audio packet builder and the pixel converters.
+ * the audio ring, the audio packet builder, the pixel converters and the
+ * pacing of the screen copies.
  *
  * Build with -fsanitize=address,undefined so that any out-of-bounds access
  * fails the run.
@@ -14,6 +15,7 @@
 #include "../plugin/ring.h"
 #include "../plugin/audiopack.h"
 #include "../plugin/convert.h"
+#include "../plugin/pace.h"
 
 static int g_fail;
 
@@ -39,6 +41,7 @@ static void test_sizes(void)
     CHECK(sizeof(ppj_pkt_hdr) == PPJ_PKT_HDR_SIZE);
     CHECK(sizeof(ppj_info) == PPJ_INFO_SIZE);
     CHECK(sizeof(ppj_stats) == PPJ_STATS_SIZE);
+    CHECK(sizeof(ppj_stats_more) == PPJ_STATS_MORE_SIZE);
     CHECK(sizeof(ppj_video_hdr) == PPJ_VIDEO_HDR_SIZE);
     CHECK(sizeof(ppj_audio_rec) == PPJ_AUDIO_REC_SIZE);
     CHECK(sizeof(ppj_cmd) == PPJ_CMD_SIZE);
@@ -362,9 +365,95 @@ static void test_convert(void)
     test_convert_case(20, 6, 32);
 }
 
+/* ---- pace ----------------------------------------------------------------- */
+
+#define BUF_A 0x04000000u
+#define BUF_B 0x04088000u
+
+/*
+ * The capture thread's choice at each of `vblanks` vblanks, for a game that
+ * puts up another picture every `every` vblanks (0: never, it draws into the
+ * one buffer). Returns the number of copies made.
+ */
+static int pace_copies(uint32_t every, uint32_t vblanks)
+{
+    pace_t p;
+    uint32_t v, grab_flips = 0;
+    int grabbed = 0, copies = 0;
+
+    pace_reset(&p);
+    for (v = 1000; v < 1000 + vblanks; v++) {
+        uint32_t buf = (every && (((v - 1000) / every) & 1)) ? BUF_B : BUF_A;
+        uint32_t flips = pace_note(&p, buf, v);
+
+        if (grabbed && pace_same(&p, grab_flips, v))
+            continue;
+        copies++;
+        grab_flips = flips;
+        grabbed = 1;
+    }
+    return copies;
+}
+
+static void test_pace(void)
+{
+    pace_t p;
+    uint32_t n, v;
+
+    /* One copy for each picture of the game, whatever its frame rate (a copy at
+       every vblank only until the game is known to flip). */
+    CHECK(pace_copies(1, 600) == 600);
+    CHECK(pace_copies(2, 600) >= 300 && pace_copies(2, 600) <= 300 + 2 * PACE_MIN_FLIPS);
+    CHECK(pace_copies(3, 600) >= 200 && pace_copies(3, 600) <= 200 + 3 * PACE_MIN_FLIPS);
+    CHECK(pace_copies(6, 600) >= 100 && pace_copies(6, 600) <= 100 + 6 * PACE_MIN_FLIPS);
+    /* A game that never flips is copied by the clock. */
+    CHECK(pace_copies(0, 600) == 600);
+    /* So is one that flips too rarely to tell anything. */
+    CHECK(pace_copies(PACE_FRESH_VBLANKS * 2, 600) > 300);
+
+    /* A game that stops flipping (a loading screen) is copied by the clock again
+       after a moment, and by its flips once they come back. */
+    pace_reset(&p);
+    n = 0;
+    for (v = 0; v < 20; v++)
+        n = pace_note(&p, (v & 1) ? BUF_B : BUF_A, v);
+    CHECK(n == 20);
+    CHECK(pace_same(&p, n, 20));
+    CHECK(pace_same(&p, n, 19 + PACE_FRESH_VBLANKS - 1));
+    CHECK(!pace_same(&p, n, 19 + PACE_FRESH_VBLANKS));
+    CHECK(pace_note(&p, BUF_B, 500) == n);
+    CHECK(!pace_same(&p, n, 500));
+    CHECK(pace_note(&p, BUF_A, 501) == n + 1);
+    CHECK(pace_same(&p, n + 1, 501) && !pace_same(&p, n, 501));
+
+    /* The vblank counter wraps around. */
+    pace_reset(&p);
+    for (v = 0; v < 8; v++)
+        n = pace_note(&p, (v & 1) ? BUF_B : BUF_A, 0xFFFFFFF8u + v);
+    CHECK(pace_same(&p, n, 3));
+    CHECK(!pace_same(&p, n, PACE_FRESH_VBLANKS));
+
+    /* A flip to the other buffer and back while a copy runs: the address is the
+       same afterwards, the count is not (the sender thread saw the other one). */
+    pace_reset(&p);
+    for (v = 0; v < 8; v++)
+        pace_note(&p, (v & 1) ? BUF_B : BUF_A, v);
+    n = pace_note(&p, BUF_A, 8);
+    pace_note(&p, BUF_B, 9);
+    CHECK(pace_note(&p, BUF_A, 10) == n + 2);
+
+    /* The rest after a copy: twice as long as the copy took, within a limit. */
+    CHECK(pace_rest_until(1000, 21000) == 61000);
+    CHECK(pace_resting(60999, 61000) && !pace_resting(61000, 61000) && !pace_resting(90000, 61000));
+    CHECK(pace_rest_until(0, 1000000) == 1000000 + PACE_REST_MAX_US);
+    CHECK(pace_rest_until(0xFFFFF000u, 0x00000800u) == 0x00003800u);
+    CHECK(pace_resting(0xFFFFFFF0u, 0x00003800u) && !pace_resting(0x00003800u, 0x00003800u));
+}
+
 int main(void)
 {
     test_sizes();
+    test_pace();
     test_ring_edges();
     test_ring_model(64);
     test_ring_model(257);
