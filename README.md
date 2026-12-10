@@ -186,8 +186,8 @@ the network.
 
 Limits: games and homebrew that use the USB port themselves (cameras, microphones, GPS, USB
 storage modes of file managers and of ARK's launcher) cannot use it while the plugin is loaded; the XMB and PS1 games
-are not streamed; controller input from the PC is not implemented. So far it has been tested on
-a PSP-3000 only.
+are not streamed; controller input from the PC is not implemented. It has been tested on a
+PSP-3000 only.
 
 ## Building
 
