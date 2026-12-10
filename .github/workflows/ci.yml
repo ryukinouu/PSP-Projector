@@ -117,7 +117,8 @@ jobs:
           name: PSP-Projector
           path: dist
       # The notes are release-notes/v0.3.0.md if there is one, else the tag's message; the
-      # checksums are added. The public copy leaves out lines that link into this private repo.
+      # checksums are added. The copy in raven-suite-releases leaves out lines that link into this
+      # repository.
       - name: Notes
         run: |
           tag="$GITHUB_REF_NAME"
