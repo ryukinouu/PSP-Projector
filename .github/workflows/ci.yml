@@ -5,6 +5,8 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  # A run started by hand (Actions, CI, Run workflow) also signs the app, without publishing.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -101,11 +103,59 @@ jobs:
           $got = (Get-Item dist\PSP-Projector.exe).VersionInfo.ProductVersion
           if ($got -ne $want) { Write-Error "The exe says $got, the tag $want."; exit 1 }
 
+  # Signs the tested app with Raven Suite's code signing certificate (Azure Artifact Signing), so
+  # Windows names its publisher, also in the permission prompt of the driver setup. Only on a tag
+  # or a run started by hand. Only this job can sign: it runs in the "signing" environment, whose
+  # sign-in Azure accepts for main and v* tags of this repository only. The signed app replaces
+  # the unsigned one among the run's files.
+  sign:
+    name: Sign the app
+    needs: windows
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: windows-latest
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: PSP-Projector
+          path: dist
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          signing-account-name: ravensuite
+          certificate-profile-name: ravensuite
+          files: ${{ github.workspace }}\dist\PSP-Projector.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: PSP-Projector
+          description-url: https://raven-suite.com/
+      - name: Check the signature
+        shell: pwsh
+        run: |
+          $sig = Get-AuthenticodeSignature dist/PSP-Projector.exe
+          if ($sig.Status -ne 'Valid') { throw "PSP-Projector.exe is not signed: $($sig.StatusMessage)" }
+          "Signed by $($sig.SignerCertificate.Subject), timestamped by $($sig.TimeStamperCertificate.Subject)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PSP-Projector
+          overwrite: true
+          if-no-files-found: error
+          path: dist
+
   # A tag v0.3.0 publishes the release here and, as project-v0.3.0, in the public
   # ryukinouu/raven-suite-releases, which is where Raven Suite installs PSP-Projector from.
   release:
     name: Publish
-    needs: [tests, windows]
+    needs: [tests, sign]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
