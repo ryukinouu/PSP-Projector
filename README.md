@@ -249,7 +249,11 @@ release-notes/  the notes of each release
 
 ## License
 
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+Copyright (C) 2026 Mahir Hassan. PSP-Projector is free software: you can share and change it under the GNU General Public License, version 3 or
+(at your option) any later version. See [LICENSE](LICENSE).
+
+The licence covers the code, not the Raven Suite name, the raven logo or the apps' names and
+icons: see [TRADEMARKS.md](TRADEMARKS.md).
 
 The *Upscaled* picture uses AMD FidelityFX Super Resolution 1 (`pc/res/ffx_a.h`,
 `pc/res/ffx_fsr1.h`; © 2021 Advanced Micro Devices, Inc., MIT licence, see
