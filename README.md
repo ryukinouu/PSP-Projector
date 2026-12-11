@@ -48,9 +48,9 @@ for you, so `PSP-Projector.exe` is all you need; the separate `.prx` is for inst
 3. **Play.** Leave USB mode, start a game or a homebrew app, and connect the cable. The picture
    appears in the window within a few seconds.
 
-Windows may warn that the app is from an unknown publisher, because it is not code-signed.
-Choose *More info → Run anyway*. For the same reason, Windows' permission prompt for the driver
-names an unknown publisher.
+The app is code-signed (publisher: Mahir Hassan), and Windows' permission prompt for the driver
+names that publisher. Windows SmartScreen may still say it does not know the app, as it does with
+programs that few people have downloaded: choose *More info → Run anyway*.
 
 To remove the plugin, change `on` to `off` on its lines in `PLUGINS.TXT`, or delete the lines
 and the file.
