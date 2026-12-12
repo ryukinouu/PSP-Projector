@@ -1,0 +1,68 @@
+[package]
+name = "psp-projector"
+version = "0.5.0"
+description = "PSP-Projector: a PSP's screen and sound on the computer, over the USB cable (Linux and macOS)"
+authors = ["Mahir Hassan"]
+license = "GPL-3.0-or-later"
+publish = false
+edition = "2021"
+rust-version = "1.95"
+
+[[bin]]
+name = "PSP-Projector"
+path = "src/main.rs"
+
+[features]
+# For trying the Pro features without an entitlement: never for a release (build.rs refuses it
+# for a plain version number, as build-pc.sh does for the Windows app).
+pro-unlocked = []
+
+[build-dependencies]
+# Compiles the app's core (../pc/src/core, C++) into this program, so the picture, the sound
+# and the checks here are the Windows app's own.
+cc = "1"
+
+[dependencies]
+# The window (X11 and Wayland on Linux, AppKit on macOS).
+winit = "0.30"
+# The picture (Vulkan or OpenGL on Linux, Metal on macOS, Direct3D 12 on Windows).
+wgpu = "30"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+# The bar, the menu and the messages, drawn over the picture.
+egui = { version = "0.38", features = ["default_fonts"] }
+egui-wgpu = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+# Sound (ALSA, which PipeWire and PulseAudio stand behind, on Linux; CoreAudio on macOS).
+cpal = "0.18"
+# The PSP over USB (usbfs on Linux, IOKit on macOS, WinUSB on Windows).
+nusb = "0.2"
+# "Copy screenshot".
+arboard = { version = "3", features = ["wayland-data-control"] }
+# The Pictures folder, where the system says it is.
+dirs = "7"
+# The window's icon, and the pictures of the render test.
+png = "0.18"
+
+[target.'cfg(unix)'.dependencies]
+# The lock file other apps look for, the time, the mounted volumes of macOS.
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Only for running this program on Windows while working on it: the Windows app is pc/.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+strip = true
+
+# The picture's pixels are handled on every frame: keep the tests' builds quick at it too.
+[profile.dev.package."*"]
+opt-level = 2

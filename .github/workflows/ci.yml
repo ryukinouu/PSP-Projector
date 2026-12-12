@@ -103,6 +103,136 @@ jobs:
           $got = (Get-Item dist\PSP-Projector.exe).VersionInfo.ProductVersion
           if ($got -ne $want) { Write-Error "The exe says $got, the tag $want."; exit 1 }
 
+  # The program for Linux (desktop/): its tests, the program itself, and one start in demo mode
+  # on an X11 screen with Mesa's software renderer. Built on Ubuntu 22.04, so it runs on any
+  # system with that C library or a newer one. The plugin is the one the build job made.
+  linux:
+    name: Linux
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PSP-Projector
+          path: dist
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="${GITHUB_REF_NAME#v}"; else version="dev $(git rev-parse --short HEAD)"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      # ALSA's headers to build against; Xvfb and Mesa (OpenGL and Vulkan on the processor) to
+      # start the program in.
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev xvfb xauth libgl1-mesa-dri libegl1 mesa-vulkan-drivers libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2
+      - name: Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Tests
+        working-directory: desktop
+        run: cargo test --locked
+      - name: Program
+        working-directory: desktop
+        run: |
+          cargo build --release --locked
+          mkdir -p ../out
+          cp "${CARGO_TARGET_DIR:-target}/release/PSP-Projector" ../out/PSP-Projector-linux-x86_64
+          ../out/PSP-Projector-linux-x86_64 --version
+      - name: The version in the program
+        if: github.ref_type == 'tag'
+        run: |
+          got="$(out/PSP-Projector-linux-x86_64 --version)"
+          if [ "$got" != "PSP-Projector $VERSION" ]; then echo "::error::The program says '$got', the tag $VERSION."; exit 1; fi
+      # Eight seconds of the built-in test picture and tone: the program ends by itself and says
+      # whether pictures reached its window.
+      - name: The program starts (demo mode)
+        run: |
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/config" XDG_RUNTIME_DIR="$RUNNER_TEMP/run"
+          mkdir -p "$XDG_RUNTIME_DIR" && chmod 700 "$XDG_RUNTIME_DIR"
+          if ! xvfb-run -a -s "-screen 0 1280x800x24" out/PSP-Projector-linux-x86_64 --demo --log --quit-after 8; then
+            cat "$XDG_CONFIG_HOME/PSP-Projector/log.txt" || true
+            echo "::error::PSP-Projector drew no picture in demo mode."
+            exit 1
+          fi
+          grep -E 'gfx:|sound:' "$XDG_CONFIG_HOME/PSP-Projector/log.txt" || true
+      # The Pro pictures on this renderer: every shader has to work, and the report says how
+      # close the pictures made in between are to the true ones.
+      - name: The Pro pictures (render test)
+        run: |
+          out/PSP-Projector-linux-x86_64 --render-test "$RUNNER_TEMP/render-test"
+          cat "$RUNNER_TEMP/render-test/report.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PSP-Projector-linux
+          if-no-files-found: error
+          path: out/PSP-Projector-linux-x86_64
+
+  # The same program as PSP-Projector.app, for Apple silicon and Intel Macs in one
+  # (desktop/macos/package.sh). Signed without a certificate, not notarized.
+  macos:
+    name: macOS (Apple silicon and Intel)
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: PSP-Projector
+          path: dist
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then version="${GITHUB_REF_NAME#v}"; else version="dev $(git rev-parse --short HEAD)"; fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal && rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+      - name: Tests
+        working-directory: desktop
+        run: cargo test --locked
+      - name: App
+        run: sh desktop/macos/package.sh out
+      # Both kinds of Mac in the one program, its version and its signature, from the zip as
+      # people get it; then eight seconds of demo mode, and the Pro pictures on Metal.
+      - name: Check the app
+        run: |
+          app="$(mktemp -d)"
+          ditto -x -k out/PSP-Projector-macos.zip "$app"
+          plist="$app/PSP-Projector.app/Contents/Info.plist"
+          program="$app/PSP-Projector.app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")"
+          archs="$(lipo -archs "$program")"
+          echo "$program: $archs"
+          for arch in x86_64 arm64; do
+            case " $archs " in *" $arch "*) ;; *) echo "::error::The app has no $arch part."; exit 1 ;; esac
+          done
+          test -s "$app/PSP-Projector.app/Contents/Resources/PSP-Projector.icns"
+          codesign --verify --deep --strict "$app/PSP-Projector.app"
+          got="$("$program" --version)"
+          echo "$got, in Info.plist $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$got" != "PSP-Projector $VERSION" ]; then
+            echo "::error::The app says '$got', the tag $VERSION."; exit 1
+          fi
+          if ! "$program" --demo --log --quit-after 8; then
+            cat "$HOME/Library/Application Support/PSP-Projector/log.txt" || true
+            echo "::error::PSP-Projector drew no picture in demo mode."
+            exit 1
+          fi
+          grep -E 'gfx:|sound:' "$HOME/Library/Application Support/PSP-Projector/log.txt" || true
+          "$program" --render-test "$RUNNER_TEMP/render-test"
+          cat "$RUNNER_TEMP/render-test/report.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PSP-Projector-macos
+          if-no-files-found: error
+          path: out/PSP-Projector-macos.zip
+
   # Signs the tested app with Raven Suite's code signing certificate (Azure Artifact Signing), so
   # Windows names its publisher, also in the permission prompt of the driver setup. Only on a tag
   # or a run started by hand. Only this job can sign: it runs in the "signing" environment, whose
@@ -155,7 +285,7 @@ jobs:
   # ryukinouu/raven-suite-releases, which is where Raven Suite installs PSP-Projector from.
   release:
     name: Publish
-    needs: [tests, sign]
+    needs: [tests, sign, linux, macos]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     permissions:
@@ -165,6 +295,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: PSP-Projector
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: PSP-Projector-linux
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: PSP-Projector-macos
           path: dist
       # The notes are release-notes/v0.3.0.md if there is one, else the tag's message; the
       # checksums are added. The copy in raven-suite-releases leaves out lines that link into this
@@ -184,19 +322,22 @@ jobs:
             echo '## SHA-256'
             echo
             echo '```'
-            (cd dist && sha256sum PSP-Projector.exe psp-projector.prx)
+            (cd dist && sha256sum PSP-Projector.exe PSP-Projector-linux-x86_64 PSP-Projector-macos.zip psp-projector.prx)
             echo '```'
           } >> notes.md
           grep -v 'github\.com/ryukinouu/PSP-Projector' notes.md > public-notes.md
           echo "VERSION=${tag#v}" >> "$GITHUB_ENV"
+          echo "FILES=dist/PSP-Projector.exe dist/PSP-Projector-linux-x86_64 dist/PSP-Projector-macos.zip dist/psp-projector.prx" >> "$GITHUB_ENV"
       - name: Release in this repository
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" dist/PSP-Projector.exe dist/psp-projector.prx --clobber
+            # shellcheck disable=SC2086 # FILES is a list of names without spaces
+            gh release upload "$GITHUB_REF_NAME" $FILES --clobber
           else
-            gh release create "$GITHUB_REF_NAME" dist/PSP-Projector.exe dist/psp-projector.prx \
+            # shellcheck disable=SC2086
+            gh release create "$GITHUB_REF_NAME" $FILES \
               --verify-tag --title "PSP-Projector $VERSION" --notes-file notes.md
           fi
       - name: Release in raven-suite-releases
@@ -210,8 +351,10 @@ jobs:
           fi
           tag="project-$GITHUB_REF_NAME"
           if gh release view "$tag" > /dev/null 2>&1; then
-            gh release upload "$tag" dist/PSP-Projector.exe dist/psp-projector.prx --clobber
+            # shellcheck disable=SC2086
+            gh release upload "$tag" $FILES --clobber
           else
-            gh release create "$tag" dist/PSP-Projector.exe dist/psp-projector.prx \
+            # shellcheck disable=SC2086
+            gh release create "$tag" $FILES \
               --title "PSP-Projector $VERSION" --notes-file public-notes.md
           fi

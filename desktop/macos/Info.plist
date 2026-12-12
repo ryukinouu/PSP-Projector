@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- What macOS reads about PSP-Projector.app. package.sh puts the version where @VERSION@ is. -->
+<plist version="1.0">
+<dict>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleName</key>
+	<string>PSP-Projector</string>
+	<key>CFBundleDisplayName</key>
+	<string>PSP-Projector</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.ryukinouu.pspprojector</string>
+	<key>CFBundleExecutable</key>
+	<string>PSP-Projector</string>
+	<key>CFBundleIconFile</key>
+	<string>PSP-Projector</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>10.15</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.utilities</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright (C) 2026 Mahir Hassan</string>
+	<!-- macOS asks before an app reads a memory stick, and shows this as the reason. -->
+	<key>NSRemovableVolumesUsageDescription</key>
+	<string>PSP-Projector looks for the PSP's memory stick to put its plugin there.</string>
+</dict>
+</plist>

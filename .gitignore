@@ -7,6 +7,7 @@ dist/
 *.exe
 *.res.o
 pc/res/psp-projector.prx
+desktop/target/
 
 # editor and tool leftovers
 __pycache__/

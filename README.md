@@ -1,8 +1,8 @@
 # PSP-Projector
 
-Shows a PSP's screen in a window on a Windows PC and plays its sound, over the USB cable.
-Made for sharing a game on Discord or recording it: the window shows only the picture, and its
-controls appear only while the mouse is over it.
+Shows a PSP's screen in a window on a PC and plays its sound, over the USB cable. For Windows,
+Linux and macOS. Made for sharing a game on Discord or recording it: the window shows only the
+picture, and its controls appear only while the mouse is over it.
 
 It works with retail games (UMD discs and ISO/CSO images) and with homebrew, on a PSP running
 the ARK-4 custom firmware.
@@ -11,9 +11,13 @@ the ARK-4 custom firmware.
 |---|---|---|
 | Plugin | `psp-projector.prx` | PSP with ARK-4 custom firmware (6.60 / 6.61) |
 | App | `PSP-Projector.exe` | Windows 10 / 11, 64-bit. One file, nothing to install |
+| App | `PSP-Projector-linux-x86_64` | Linux, 64-bit, on X11 and on Wayland. One file, nothing to install |
+| App | `PSP-Projector-macos.zip` | macOS 10.15 or newer, Apple silicon and Intel |
 
-Both files are on the [Releases](../../releases) page. The app contains the plugin and installs it
-for you, so `PSP-Projector.exe` is all you need; the separate `.prx` is for installing by hand.
+The files are on the [Releases](../../releases) page. The app contains the plugin and installs it
+for you, so the app for your system is all you need; the separate `.prx` is for installing by
+hand. What follows is written for Windows; what differs on the other two is under
+[Linux and macOS](#linux-and-macos).
 
 ## Setting up
 
@@ -150,6 +154,106 @@ always. If this PC's graphics cannot do that, the app says so and goes back to t
 For trying the Pro features without an entitlement, the app can be built with
 `-e PRO_UNLOCKED=1` (never for a release; the build refuses it for a plain version number).
 
+## Linux and macOS
+
+New in 0.5.0. On these two the app is a second program (`desktop/`, written in Rust) around the
+same core as the Windows app: reading the stream, smoothing it, timing the pictures, mixing the
+sound and checking Raven Suite Pro are the same source files in both. It has the Windows app's
+window, menu, keys and settings, and installs the plugin the same way.
+
+Both are built and tested by GitHub's runners (`.github/workflows/ci.yml`): the tests run on
+Linux and on a Mac, and each program is started there once in demo mode. The Linux program was
+also run in a container, drawn by Mesa's software renderer with Vulkan and with OpenGL, on an X11
+screen (Xvfb, bare and with a window manager) and on a Wayland desktop (sway, with no X11 at
+all). There it showed the demo picture and played its sound (recorded and checked for gaps), was
+worked with pointer and keys (the bar, the menus, full screen, the window sizes), saved and copied
+a screenshot, drew the *Upscaled* and *Pixel art* pictures, and, with no PSP, installed the plugin
+on a stand-in memory stick (a FAT volume mounted under `/media`). **Not tried:** a real PSP on
+either system (finding it on the cable, the stream itself, the permission step below with a real
+password prompt), a real Linux PC (a graphics card, GNOME or KDE, a screen with scaling), frame
+generation on Linux with anything faster than the software renderer, which is too slow to make
+its pictures in time, and a real Mac: the Mac app has only ever run on GitHub's runner.
+
+What differs from the Windows app:
+
+- **No driver.** macOS needs nothing. Linux needs a permission, once (below).
+- **Where things are.** Settings and the log are in `~/.config/PSP-Projector` on Linux
+  (`$XDG_CONFIG_HOME` if set) and in `~/Library/Application Support/PSP-Projector` on a Mac;
+  screenshots go to the `PSP-Projector` folder in Pictures. Raven Suite Pro's file is read where
+  Raven Suite keeps it there: `~/.config/Raven Suite/entitlement.json`, or
+  `~/Library/Application Support/Raven Suite/entitlement.json`.
+- **Drawing.** Everything is drawn with Vulkan or OpenGL on Linux and with Metal on a Mac. If the
+  graphics cannot draw a Pro picture, the app says so and shows the plain one.
+- **Frame generation** times its pictures by the computer's clock, 60 a second, not by the
+  screen's refreshes (the statistics say "own clock"), so now and then a picture stays on the
+  screen for two refreshes.
+- **Wayland.** A window there cannot be kept on top or put back where it was (*Always on top* is
+  greyed out; the window's size is remembered), and it has no icon of its own, because a Wayland
+  desktop takes icons from installed programs and this is one file. Copying a screenshot uses the
+  desktop's clipboard protocol for tools (data control), and XWayland where the desktop has
+  none.
+- **Keys.** `Cmd+C` copies a screenshot on a Mac.
+- **Command line.** `--software` draws with the system's software renderer (in the window and in
+  `--render-test`, where the Windows app has `--warp`), `--version` prints the version, and
+  `--quit-after SECONDS` ends the app by itself, with exit code 0 if pictures reached the window
+  (the runners start it that way).
+
+The Pro pictures are the Windows app's shaders written again in WGSL. `--render-test` draws the
+same made-up game pictures in both programs, and the files were compared pixel by pixel. On
+Windows' software renderer the two programs give the same pictures to the last bit. On a graphics
+card (a Radeon RX 9070, with Direct3D 12, Vulkan and OpenGL) and on Mesa's software renderer on
+Linux: *Sharp pixels* is the same everywhere; *Smooth* is the same on the card and one step of
+255 off in up to 21% of the pixels on Mesa; *Pixel art* is one step off in at most 1% of the
+pixels; *Upscaled* is within 3 steps, except on Vulkan and OpenGL at one spot of the test picture,
+where 69 of 230,400 pixels are up to 22 steps off; and the pictures made in between differ in up
+to 10% of their pixels on the card and up to 28% on Mesa (the renderers round the reduced
+pictures that the search for what moved works on differently, and it then settles elsewhere in
+places), while being as close to the true picture as Direct3D's: within 0.2 dB in every case.
+Metal on a Mac has not been compared; the run on GitHub prints its report.
+
+### Linux
+
+1. Make the file a program and start it:
+   `chmod +x PSP-Projector-linux-x86_64 && ./PSP-Projector-linux-x86_64`
+   (or **Properties → Allow executing file as program** in the file manager, then double-click).
+   It needs a system at least as new as Ubuntu 22.04, ALSA's library (`libasound2`, which
+   PipeWire and PulseAudio are reached through) and a graphics driver with Vulkan or OpenGL; a
+   desktop has all of them.
+2. **Plugin (once per PSP).** Put the PSP in USB mode. The desktop mounts its memory stick (under
+   `/media/<you>` or `/run/media/<you>`; one mounted under `/mnt` is found too). Right-click the
+   window and choose **Install plugin on PSP…**.
+3. **Permission (once per PC).** Linux lets only the administrator talk to a USB device it has
+   no driver for. When the PSP is on the cable with a game running and may not be opened, the
+   window says so and offers **Allow it**: the system asks for the administrator's password
+   once, and one file is written, `/etc/udev/rules.d/70-raven-suite-psp.rules`, which lets the
+   person sitting at the computer use the PSP. PSP-Connect and PSP-Controller use the same file.
+   To do it by hand, save this text as that file and run
+   `sudo udevadm control --reload-rules && sudo udevadm trigger`:
+
+   ```
+   # Raven Suite: lets the person at this computer use a PSP over USB (PSP-Projector, PSP-Connect,
+   # PSP-Controller), and lets PSP-Controller make its virtual keyboard, mouse and controller.
+   SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="01c9", TAG+="uaccess"
+   SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0de", TAG+="uaccess"
+   SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0df", TAG+="uaccess"
+   SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0e0", TAG+="uaccess"
+   SUBSYSTEM=="usb", ATTR{idVendor}=="054c", ATTR{idProduct}=="c0c1", TAG+="uaccess"
+   KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"
+   ```
+4. **Play**, as on Windows.
+
+### macOS
+
+1. Unzip `PSP-Projector-macos.zip` and move `PSP-Projector.app` to **Applications**.
+2. The app is not from the App Store and is not notarized, so the first time macOS refuses to open
+   it. Open it once, close the message, then go to **System Settings → Privacy & Security**, and
+   by "PSP-Projector was blocked" press **Open Anyway** (and confirm). After that it opens like
+   any app.
+3. **Plugin (once per PSP).** Put the PSP in USB mode: its memory stick appears in Finder and in
+   `/Volumes`. Right-click the window and choose **Install plugin on PSP…**. The first time,
+   macOS asks whether PSP-Projector may use files on a removable volume: allow it.
+4. **Play**, as on Windows. No driver and no permission is needed.
+
 ## How the plugin stays out of the game's way
 
 - It is loaded for games and homebrew only: not for the XMB or PS1 games.
@@ -207,20 +311,40 @@ MSYS_NO_PATHCONV=1 docker run --rm -v "$P:/src:ro" -v "$P/dist:/out" psp-project
 MSYS_NO_PATHCONV=1 docker run --rm --security-opt seccomp=unconfined -v "$P:/src:ro" psp-projector-pc sh /src/tests/run-tests.sh
 ```
 
+The program for Linux and macOS is in `desktop/` and builds with Rust (1.95 or newer) and a C++
+compiler, on the system it is for; on Linux it also needs ALSA's headers (`libasound2-dev`). It
+builds and runs on Windows as well, which is handy for working on it. It takes the plugin from
+`dist/psp-projector.prx` (step 1), or from the file `PPJ_PLUGIN` names:
+
+```sh
+cd desktop
+cargo test                      # its tests
+cargo run -- --demo             # the window, with the built-in test picture
+cargo build --release           # target/release/PSP-Projector; VERSION=0.5.0 sets the version it shows
+sh macos/package.sh ../out      # on a Mac: out/PSP-Projector-macos.zip, for both kinds of Mac
+```
+
+`cargo build --features pro-unlocked` is this program's `PRO_UNLOCKED=1`.
+
 The released plugin is built with a fixed `pspdev/pspdev` image (`PSPDEV_IMAGE` in
 [the workflow](.github/workflows/ci.yml)); with it the plugin builds byte for byte as released.
 
 ## Releasing
 
-GitHub Actions builds the plugin and the app and runs the unit tests on every push. On Windows it
-also tries the plugin installer on a stand-in memory stick and starts the app in demo mode. Each
-run keeps the files it built.
+GitHub Actions builds the plugin and the apps and runs the unit tests on every push. On Windows it
+also tries the plugin installer on a stand-in memory stick and starts the app in demo mode. The
+Linux and macOS program is built on those systems with the same plugin, its tests run there, and
+it is started once in demo mode (on Linux on an X11 screen without a graphics card). Each run
+keeps the files it built.
 
 To release 0.3.0:
 
 1. Write the notes in `release-notes/v0.3.0.md` (the earlier ones show the layout; the checksums
    are added for you) and commit them.
-2. Tag and push:
+2. Make sure `version` in `desktop/Cargo.toml` says 0.3.0, and after changing it run
+   `cargo check` there once, so that `Cargo.lock` says the same (the build of the Linux and macOS
+   program stops if the tag says something else).
+3. Tag and push:
    ```sh
    git tag -a v0.3.0 -m "PSP-Projector 0.3.0"
    git push origin v0.3.0
@@ -240,6 +364,9 @@ protocol/   the wire format shared by both sides (one header)
 plugin/     PSP kernel plugin (C)
 pc/         Windows app (C++17, Direct2D, Direct3D 11, WASAPI); pc/src/core is portable and
             unit-tested; pc/res has AMD's FSR 1 shader headers
+desktop/    Linux and macOS app (Rust: winit, wgpu, egui, cpal, nusb). pc/src/core is compiled
+            into it through desktop/native/ppj_c.h; src/shaders are the Pro pictures' shaders
+            in WGSL; macos/ makes PSP-Projector.app
 tests/      unit tests; installer_check.cpp exercises the installer on a scratch folder,
             driver_check.cpp the driver setup on a made-up device (needs administrator rights)
 tools/      import checker for the plugin, icon generator
@@ -259,3 +386,9 @@ The *Upscaled* picture uses AMD FidelityFX Super Resolution 1 (`pc/res/ffx_a.h`,
 `pc/res/ffx_fsr1.h`; © 2021 Advanced Micro Devices, Inc., MIT licence, see
 [`pc/res/ffx-license.txt`](pc/res/ffx-license.txt)). The signature check
 (`pc/src/core/ed25519.cpp`) is made from TweetNaCl, which is in the public domain.
+
+The Linux and macOS program is built from Rust libraries under the MIT, Apache 2.0, Zlib, ISC,
+BSD and similar licences (`desktop/Cargo.lock` lists them all; the main ones are winit, wgpu,
+egui, cpal, nusb and arboard), and draws its texts with the fonts that come with egui: Ubuntu
+Light (Ubuntu Font Licence 1.0), Hack (MIT, with Bitstream Vera's licence) and egui's own font of
+icons.
