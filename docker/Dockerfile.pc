@@ -1,0 +1,8 @@
+# Build environment for the Windows app (cross-compiled with MinGW-w64)
+# and for the host-side unit tests.
+FROM debian:bookworm-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      g++ make g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /work
